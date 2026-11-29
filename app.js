@@ -155,6 +155,7 @@ function createDefaultState() {
     commMuted: false,
     commSolo: false,
     lastRtcRole: null,
+    lastRoomCode: '',
     cloudProvider: 'r2',
     cloudUrl: '',
     micFx: createDefaultFx(),
@@ -211,6 +212,9 @@ let micMonitorGain = null;
 let micFxChain = null;
 let micEnabled = false;
 let isPipActive = false;
+
+const isAppleMobile = /iPad|iPhone|iPod/.test(navigator.userAgent) ||
+  (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
 
 const WORKLET_CODE = `
 class CuePadCrusherProcessor extends AudioWorkletProcessor {
@@ -478,12 +482,18 @@ function applyFxParamsToChain(chain, fx) {
 }
 
 function applyCommGains() {
+  const effectiveComm = state.commMuted ? 0 : state.commVol;
+  const remoteAudio = document.getElementById('rtc-remote-audio');
+
+  if (isAppleMobile && remoteAudio) {
+    remoteAudio.muted = !!state.commMuted;
+    remoteAudio.volume = Math.max(0, Math.min(1, effectiveComm));
+  }
+
   if (!audioCtx) return;
   const now = audioCtx.currentTime;
-  const effectiveComm = state.commMuted ? 0 : state.commVol;
   if (broadcastBus) broadcastBus.gain.setTargetAtTime(effectiveComm, now, 0.015);
-  if (rtcRemoteGain) rtcRemoteGain.gain.setTargetAtTime(effectiveComm, now, 0.015);
-  // ソロ（自パッド無視）ON時はサンプラーパスを一時的に無音化
+  if (rtcRemoteGain) rtcRemoteGain.gain.setTargetAtTime(isAppleMobile ? 0 : effectiveComm, now, 0.015);
   if (samplerBus) samplerBus.gain.setTargetAtTime(state.commSolo ? 0 : 1, now, 0.015);
 }
 
@@ -1004,9 +1014,187 @@ document.getElementById('btn-pip-restore').onclick = () => {
   if (docPipWin) docPipWin.close();
 };
 
-// ===== 7. WebRTC (送受信ステータスUI / 切断・再接続 / 前回接続再現) =====
+// ===== 7. WebRTC（合言葉方式：外部依存ゼロのMQTT over WSS + BroadcastChannel自動シグナリング） =====
+const MQTT_BROKERS = [
+  'wss://broker.emqx.io:8084/mqtt',
+  'wss://broker.hivemq.com:8884/mqtt'
+];
+const myPeerId = `cp_${Math.random().toString(36).slice(2, 10)}`;
+
 let pc = null;
 let currentRtcRole = null; // 'sender' | 'receiver' | null
+let currentRoomCode = '';
+let pendingCandidates = [];
+let targetRemotePeerId = null;
+let activeOfferTarget = null;
+let sigWs = null;
+let sigBc = null;
+let sigKeepAlive = null;
+let sigHelloTimer = null;
+let sigTopic = '';
+
+function encodeVarInt(n) {
+  const out = [];
+  do {
+    let d = n % 128;
+    n = Math.floor(n / 128);
+    if (n > 0) d |= 0x80;
+    out.push(d);
+  } while (n > 0);
+  return out;
+}
+
+function mqttEncodeString(str) {
+  const b = new TextEncoder().encode(str);
+  const out = new Uint8Array(2 + b.length);
+  out[0] = (b.length >> 8) & 0xff;
+  out[1] = b.length & 0xff;
+  out.set(b, 2);
+  return out;
+}
+
+function mqttPacket(typeByte, body) {
+  const rem = encodeVarInt(body.length);
+  const out = new Uint8Array(1 + rem.length + body.length);
+  out[0] = typeByte;
+  out.set(rem, 1);
+  out.set(body, 1 + rem.length);
+  return out;
+}
+
+async function makeRoomTopic(roomCode) {
+  const raw = `cuepad-rtc-v1:${roomCode.trim()}`;
+  if (window.crypto && crypto.subtle) {
+    const hash = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(raw));
+    const hex = [...new Uint8Array(hash)].map((b) => b.toString(16).padStart(2, '0')).join('');
+    return `cuepad/v1/${hex.slice(0, 24)}`;
+  }
+  return `cuepad/v1/${encodeURIComponent(raw)}`;
+}
+
+function closeSignaling() {
+  if (sigKeepAlive) { clearInterval(sigKeepAlive); sigKeepAlive = null; }
+  if (sigHelloTimer) { clearInterval(sigHelloTimer); sigHelloTimer = null; }
+  if (sigBc) { try { sigBc.close(); } catch {} sigBc = null; }
+  if (sigWs) { try { sigWs.close(); } catch {} sigWs = null; }
+}
+
+function sendSignalMsg(payload) {
+  const json = JSON.stringify(payload);
+  if (sigBc) {
+    try { sigBc.postMessage(json); } catch {}
+  }
+  if (sigWs && sigWs.readyState === WebSocket.OPEN && sigTopic) {
+    const tBytes = mqttEncodeString(sigTopic);
+    const pBytes = new TextEncoder().encode(json);
+    const body = new Uint8Array(tBytes.length + pBytes.length);
+    body.set(tBytes, 0);
+    body.set(pBytes, tBytes.length);
+    sigWs.send(mqttPacket(0x30, body));
+  }
+}
+
+async function openSignaling(roomCode, onReady, onMessage) {
+  closeSignaling();
+  sigTopic = await makeRoomTopic(roomCode);
+
+  // 同一ブラウザ内タブ間なら即応するBroadcastChannelも併用
+  if ('BroadcastChannel' in window) {
+    sigBc = new BroadcastChannel(sigTopic);
+    sigBc.onmessage = (ev) => {
+      try {
+        const msg = JSON.parse(ev.data);
+        if (msg.from !== myPeerId) onMessage(msg);
+      } catch {}
+    };
+  }
+
+  let brokerIdx = 0;
+  let connectedOnce = false;
+
+  const tryConnect = () => {
+    if (brokerIdx >= MQTT_BROKERS.length) {
+      setRtcStatusAll('シグナリングサーバーに接続できません（ネット環境をご確認ください）', 'failed');
+      return;
+    }
+    const url = MQTT_BROKERS[brokerIdx];
+    const ws = new WebSocket(url, 'mqtt');
+    ws.binaryType = 'arraybuffer';
+    sigWs = ws;
+
+    let rxBuf = new Uint8Array(0);
+    const appendRx = (chunk) => {
+      const next = new Uint8Array(rxBuf.length + chunk.length);
+      next.set(rxBuf, 0);
+      next.set(chunk, rxBuf.length);
+      rxBuf = next;
+    };
+
+    ws.onopen = () => {
+      const cid = mqttEncodeString(myPeerId);
+      const vh = new Uint8Array([0x00, 0x04, 0x4d, 0x51, 0x54, 0x54, 0x04, 0x02, 0x00, 0x3c]);
+      const connBody = new Uint8Array(vh.length + cid.length);
+      connBody.set(vh, 0);
+      connBody.set(cid, vh.length);
+      ws.send(mqttPacket(0x10, connBody));
+    };
+
+    ws.onmessage = (ev) => {
+      appendRx(new Uint8Array(ev.data));
+      while (rxBuf.length >= 2) {
+        let mult = 1, remLen = 0, pos = 1, hasMore = true;
+        while (hasMore) {
+          if (pos >= rxBuf.length) return;
+          const b = rxBuf[pos++];
+          remLen += (b & 127) * mult;
+          mult *= 128;
+          hasMore = (b & 128) !== 0;
+        }
+        const totalLen = pos + remLen;
+        if (rxBuf.length < totalLen) return;
+
+        const pktType = rxBuf[0] >> 4;
+        const flags = rxBuf[0] & 0x0f;
+        const body = rxBuf.subarray(pos, totalLen);
+        rxBuf = rxBuf.subarray(totalLen);
+
+        if (pktType === 2) { // CONNACK
+          connectedOnce = true;
+          const tBytes = mqttEncodeString(sigTopic);
+          const subBody = new Uint8Array(2 + tBytes.length + 1);
+          subBody[0] = 0x00; subBody[1] = 0x01;
+          subBody.set(tBytes, 2);
+          subBody[2 + tBytes.length] = 0x00;
+          ws.send(mqttPacket(0x82, subBody));
+
+          sigKeepAlive = setInterval(() => {
+            if (ws.readyState === WebSocket.OPEN) ws.send(new Uint8Array([0xc0, 0x00]));
+          }, 25000);
+          onReady();
+        } else if (pktType === 3) { // PUBLISH
+          const tLen = (body[0] << 8) | body[1];
+          let payOff = 2 + tLen;
+          if (((flags >> 1) & 0x03) > 0) payOff += 2;
+          const text = new TextDecoder().decode(body.subarray(payOff));
+          try {
+            const msg = JSON.parse(text);
+            if (msg.from !== myPeerId) onMessage(msg);
+          } catch {}
+        }
+      }
+    };
+
+    ws.onerror = () => {
+      if (!connectedOnce && sigWs === ws) {
+        brokerIdx++;
+        try { ws.close(); } catch {}
+        tryConnect();
+      }
+    };
+  };
+
+  tryConnect();
+}
 
 function updateCommVisuals(connState = 'closed') {
   const banner = $('comm-banner');
@@ -1026,7 +1214,7 @@ function updateCommVisuals(connState = 'closed') {
   if (isConnected && currentRtcRole === 'sender') {
     banner.classList.add('sending');
     badge.textContent = '📡 送信中 (ON AIR)';
-    detail.textContent = '他端末へ音声を送信しています';
+    detail.textContent = `合言葉: ${currentRoomCode}`;
     rackTitle.textContent = 'SEND';
     rackTitle.classList.add('sending');
     connBtn.textContent = '切断';
@@ -1035,16 +1223,16 @@ function updateCommVisuals(connState = 'closed') {
   } else if (isConnected && currentRtcRole === 'receiver') {
     banner.classList.add('receiving');
     badge.textContent = '📥 受信中 (RECEIVING)';
-    detail.textContent = '相手から音声を受信しています';
+    detail.textContent = `合言葉: ${currentRoomCode}`;
     rackTitle.textContent = 'RCV';
     rackTitle.classList.add('receiving');
     connBtn.textContent = '切断';
     connBtn.classList.add('disconnect');
     commChip.classList.add('on');
-  } else if (pc && isActive) {
+  } else if ((pc && isActive) || sigHelloTimer) {
     banner.classList.add(currentRtcRole === 'sender' ? 'sending' : 'receiving');
-    badge.textContent = currentRtcRole === 'sender' ? '📡 送信準備中...' : '📥 受信待機中...';
-    detail.textContent = `状態: ${connState}`;
+    badge.textContent = currentRtcRole === 'sender' ? '📡 送信待機中...' : '📥 受信待機中...';
+    detail.textContent = `合言葉: ${currentRoomCode} (${connState})`;
     rackTitle.textContent = currentRtcRole === 'sender' ? 'SEND' : 'RCV';
     connBtn.textContent = '切断';
     connBtn.classList.add('disconnect');
@@ -1052,11 +1240,11 @@ function updateCommVisuals(connState = 'closed') {
   } else {
     banner.classList.add('idle');
     badge.textContent = '通信: 未接続';
-    detail.textContent = state.lastRtcRole
-      ? `前回: ${state.lastRtcRole === 'sender' ? '送信側' : '受信側'}（再接続可）`
+    detail.textContent = (state.lastRtcRole && state.lastRoomCode)
+      ? `前回: ${state.lastRtcRole === 'sender' ? '送信' : '受信'} [${state.lastRoomCode}]`
       : '待機中';
     rackTitle.textContent = 'COMM';
-    connBtn.textContent = state.lastRtcRole ? '再接続' : '接続';
+    connBtn.textContent = (state.lastRtcRole && state.lastRoomCode) ? '再接続' : '接続';
     commChip.classList.remove('on');
   }
 
@@ -1083,22 +1271,31 @@ function boostOpusSdp(sdp) {
   );
 }
 
-function disconnectRtc() {
+function disconnectRtc(keepStatusText = null) {
+  closeSignaling();
+  targetRemotePeerId = null;
+  activeOfferTarget = null;
+  pendingCandidates = [];
+
   if (rtcRemoteSource) {
     try { rtcRemoteSource.disconnect(); } catch {}
     rtcRemoteSource = null;
   }
   const remoteAudio = document.getElementById('rtc-remote-audio');
-  remoteAudio.srcObject = null;
+  if (remoteAudio) remoteAudio.srcObject = null;
   if (pc) {
     try { pc.close(); } catch {}
     pc = null;
   }
-  setRtcStatusAll('切断されました', 'closed');
+  setRtcStatusAll(keepStatusText || '切断されました', 'closed');
 }
 
 function createPeer(role) {
-  disconnectRtc();
+  if (pc) {
+    try { pc.close(); } catch {}
+    pc = null;
+  }
+  pendingCandidates = [];
   currentRtcRole = role;
   state.lastRtcRole = role;
   saveMeta();
@@ -1106,97 +1303,186 @@ function createPeer(role) {
   pc = new RTCPeerConnection({
     iceServers: [{ urls: 'stun:stun.l.google.com:19302' }]
   });
+  pc.onicecandidate = (ev) => {
+    if (ev.candidate && targetRemotePeerId) {
+      sendSignalMsg({
+        type: 'candidate',
+        from: myPeerId,
+        to: targetRemotePeerId,
+        candidate: ev.candidate
+      });
+    }
+  };
   pc.onconnectionstatechange = () => {
-    setRtcStatusAll(pc.connectionState, pc.connectionState);
+    const st = pc ? pc.connectionState : 'closed';
+    if (st === 'connected') {
+      if (sigHelloTimer) { clearInterval(sigHelloTimer); sigHelloTimer = null; }
+      setRtcStatusAll('接続完了！音声通信中', 'connected');
+      $('modal-rtc-sender').classList.add('hidden');
+      $('modal-rtc-receiver').classList.add('hidden');
+    } else if (st === 'failed' || st === 'disconnected') {
+      setRtcStatusAll(`接続中断 (${st}) - 再接続ボタンを押してください`, st);
+    } else {
+      setRtcStatusAll(st, st);
+    }
   };
   pc.ontrack = async (ev) => {
-    await ensureAudio();
-    const remoteStream = ev.streams[0];
-    // Chrome対策: mutedの隠しaudioでストリームを動かしつつWeb Audioへ通して縦フェーダー/M/S制御
-    const remoteAudio = document.getElementById('rtc-remote-audio');
-    remoteAudio.srcObject = remoteStream;
-    remoteAudio.muted = true;
-    remoteAudio.play().catch(() => {});
+    try {
+      await ensureAudio();
+      const remoteStream = (ev.streams && ev.streams[0]) ? ev.streams[0] : new MediaStream([ev.track]);
+      const remoteAudio = document.getElementById('rtc-remote-audio');
+      remoteAudio.srcObject = remoteStream;
+      remoteAudio.muted = !isAppleMobile;
+      await remoteAudio.play().catch(() => {});
 
-    if (rtcRemoteSource) {
-      try { rtcRemoteSource.disconnect(); } catch {}
+      if (!isAppleMobile) {
+        if (rtcRemoteSource) {
+          try { rtcRemoteSource.disconnect(); } catch {}
+        }
+        rtcRemoteSource = audioCtx.createMediaStreamSource(remoteStream);
+        rtcRemoteSource.connect(rtcRemoteGain);
+      }
+      applyCommGains();
+      updateCommVisuals(pc ? pc.connectionState : 'connected');
+    } catch (err) {
+      setRtcStatusAll(`受信音声初期化エラー: ${err.message}`, 'failed');
     }
-    rtcRemoteSource = audioCtx.createMediaStreamSource(remoteStream);
-    rtcRemoteSource.connect(rtcRemoteGain);
-    applyCommGains();
-    updateCommVisuals(pc.connectionState);
   };
   return pc;
 }
 
-async function gatherIceComplete(peer) {
-  if (peer.iceGatheringState === 'complete') return;
-  await new Promise((resolve) => {
-    const check = () => {
-      if (peer.iceGatheringState === 'complete') {
-        peer.removeEventListener('icegatheringstatechange', check);
-        resolve();
+async function flushPendingCandidates() {
+  if (!pc || !pc.remoteDescription) return;
+  while (pendingCandidates.length > 0) {
+    const cand = pendingCandidates.shift();
+    try { await pc.addIceCandidate(cand); } catch {}
+  }
+}
+
+async function startRoomConnection(role, roomCode) {
+  const cleanRoom = (roomCode || '').trim();
+  if (!cleanRoom) {
+    uiAlert('合言葉を入力してください');
+    return;
+  }
+
+  await ensureAudio();
+  // ユーザー操作の延長で受信audio要素も事前アンロック（Autoplay制限回避）
+  if (role === 'receiver') {
+    const ra = document.getElementById('rtc-remote-audio');
+    if (ra) {
+      ra.muted = true;
+      ra.play().catch(() => {});
+    }
+  }
+
+  disconnectRtc('シグナリング接続中...');
+  currentRtcRole = role;
+  currentRoomCode = cleanRoom;
+  state.lastRtcRole = role;
+  state.lastRoomCode = cleanRoom;
+  saveMeta();
+
+  $('rtc-sender-room-label').textContent = cleanRoom;
+  $('rtc-receiver-room-label').textContent = cleanRoom;
+  setRtcStatusAll(`合言葉 [${cleanRoom}] で相手を探しています...`, 'connecting');
+
+  await openSignaling(
+    cleanRoom,
+    () => {
+      const announce = () => {
+        if (pc && pc.connectionState === 'connected') return;
+        sendSignalMsg({
+          type: role === 'sender' ? 'sender-ready' : 'receiver-ready',
+          from: myPeerId
+        });
+      };
+      announce();
+      sigHelloTimer = setInterval(announce, 1800);
+    },
+    async (msg) => {
+      try {
+        if (msg.to && msg.to !== myPeerId) return;
+
+        if (role === 'sender') {
+          if (msg.type === 'receiver-ready') {
+            if (activeOfferTarget === msg.from && pc && ['connecting', 'connected'].includes(pc.connectionState)) {
+              return;
+            }
+            activeOfferTarget = msg.from;
+            targetRemotePeerId = msg.from;
+            setRtcStatusAll('受信側を発見！接続交渉中...', 'connecting');
+
+            const peer = createPeer('sender');
+            rtcStreamDest.stream.getAudioTracks().forEach((t) => peer.addTrack(t, rtcStreamDest.stream));
+            const offer = await peer.createOffer();
+            offer.sdp = boostOpusSdp(offer.sdp);
+            await peer.setLocalDescription(offer);
+
+            sendSignalMsg({
+              type: 'offer',
+              from: myPeerId,
+              to: msg.from,
+              sdp: peer.localDescription
+            });
+          } else if (msg.type === 'answer' && pc && msg.from === targetRemotePeerId) {
+            await pc.setRemoteDescription(msg.sdp);
+            await flushPendingCandidates();
+            setRtcStatusAll('P2P接続を確立しています...', 'connecting');
+          } else if (msg.type === 'candidate' && msg.from === targetRemotePeerId) {
+            if (pc && pc.remoteDescription) {
+              await pc.addIceCandidate(msg.candidate);
+            } else {
+              pendingCandidates.push(msg.candidate);
+            }
+          }
+        } else if (role === 'receiver') {
+          if (msg.type === 'sender-ready') {
+            sendSignalMsg({ type: 'receiver-ready', from: myPeerId, to: msg.from });
+          } else if (msg.type === 'offer') {
+            targetRemotePeerId = msg.from;
+            setRtcStatusAll('送信側と接続交渉中...', 'connecting');
+            const peer = createPeer('receiver');
+            await peer.setRemoteDescription(msg.sdp);
+            await flushPendingCandidates();
+            const answer = await peer.createAnswer();
+            answer.sdp = boostOpusSdp(answer.sdp);
+            await peer.setLocalDescription(answer);
+
+            sendSignalMsg({
+              type: 'answer',
+              from: myPeerId,
+              to: msg.from,
+              sdp: peer.localDescription
+            });
+          } else if (msg.type === 'candidate' && msg.from === targetRemotePeerId) {
+            if (pc && pc.remoteDescription) {
+              await pc.addIceCandidate(msg.candidate);
+            } else {
+              pendingCandidates.push(msg.candidate);
+            }
+          }
+        }
+      } catch (err) {
+        setRtcStatusAll(`接続エラー: ${err.message}`, 'failed');
       }
-    };
-    peer.addEventListener('icegatheringstatechange', check);
-    setTimeout(resolve, 2500);
-  });
+    }
+  );
 }
 
-async function rtcCreateOffer() {
-  await ensureAudio();
-  const peer = createPeer('sender');
-  rtcStreamDest.stream.getAudioTracks().forEach((t) => peer.addTrack(t, rtcStreamDest.stream));
-
-  const offer = await peer.createOffer();
-  offer.sdp = boostOpusSdp(offer.sdp);
-  await peer.setLocalDescription(offer);
-  await gatherIceComplete(peer);
-
-  $('rtc-sender-offer-box').value = JSON.stringify(peer.localDescription);
-  setRtcStatusAll('Offer生成済み（受信側へ渡してください）', 'connecting');
-}
-
-async function rtcAcceptOffer() {
-  const txt = $('rtc-receiver-offer-box').value.trim();
-  if (!txt) return uiAlert('送信側のOfferテキストを貼り付けてください');
-  await ensureAudio();
-  const peer = createPeer('receiver');
-  await peer.setRemoteDescription(JSON.parse(txt));
-  const answer = await peer.createAnswer();
-  answer.sdp = boostOpusSdp(answer.sdp);
-  await peer.setLocalDescription(answer);
-  await gatherIceComplete(peer);
-
-  $('rtc-receiver-answer-box').value = JSON.stringify(peer.localDescription);
-  setRtcStatusAll('Answer生成済み（送信側へ返してください）', 'connecting');
-}
-
-async function rtcApplyAnswer() {
-  const txt = $('rtc-sender-answer-box').value.trim();
-  if (!txt || !pc) return uiAlert('先にOfferを作成し、受信側のAnswerを貼り付けてください');
-  await pc.setRemoteDescription(JSON.parse(txt));
-  setRtcStatusAll('接続試行中...', 'connecting');
-}
-
-// 以前の接続を再現（送信側ならOfferを自動生成＆コピーして送信モーダル表示）
 async function replayLastRtcConnection() {
-  if (!state.lastRtcRole) {
+  if (!state.lastRtcRole || !state.lastRoomCode) {
+    $('rtc-room-input').value = state.lastRoomCode || '';
     $('modal-comm').classList.remove('hidden');
     return;
   }
   $('modal-comm').classList.add('hidden');
   if (state.lastRtcRole === 'sender') {
     $('modal-rtc-sender').classList.remove('hidden');
-    await rtcCreateOffer();
-    try {
-      await uiWin().navigator.clipboard.writeText($('rtc-sender-offer-box').value);
-      setRtcStatusAll('前回設定(送信側)を再現しOfferをコピーしました', 'connecting');
-    } catch {}
   } else {
     $('modal-rtc-receiver').classList.remove('hidden');
-    setRtcStatusAll('前回設定(受信側)を開きました。Offerを貼ってください', 'closed');
   }
+  await startRoomConnection(state.lastRtcRole, state.lastRoomCode);
 }
 
 // ===== 8. 高速音声エンコード (Ogg Opus / ADTS AAC) & Store ZIP パッケージ =====
@@ -1234,8 +1520,8 @@ function buildOggPage(packets, serial, seq, granulePos, headerType) {
   const page = new Uint8Array(headerLen + payloadLen);
   const view = new DataView(page.buffer);
 
-  page.set([0x4f, 0x67, 0x67, 0x53], 0); // 'OggS'
-  page[4] = 0; // version
+  page.set([0x4f, 0x67, 0x67, 0x53], 0);
+  page[4] = 0;
   page[5] = headerType;
   view.setUint32(6, granulePos & 0xffffffff, true);
   view.setUint32(10, Math.floor(granulePos / 0x100000000), true);
@@ -1261,7 +1547,7 @@ function muxOggOpus(chunks, channels) {
 
   const opusHead = new Uint8Array(19);
   const hv = new DataView(opusHead.buffer);
-  opusHead.set([0x4f, 0x70, 0x75, 0x73, 0x48, 0x65, 0x61, 0x64], 0); // 'OpusHead'
+  opusHead.set([0x4f, 0x70, 0x75, 0x73, 0x48, 0x65, 0x61, 0x64], 0);
   opusHead[8] = 1;
   opusHead[9] = channels;
   hv.setUint16(10, 312, true);
@@ -1273,7 +1559,7 @@ function muxOggOpus(chunks, channels) {
   const vendor = new TextEncoder().encode('CuePad');
   const opusTags = new Uint8Array(8 + 4 + vendor.length + 4);
   const tv = new DataView(opusTags.buffer);
-  opusTags.set([0x4f, 0x70, 0x75, 0x73, 0x54, 0x61, 0x67, 0x73], 0); // 'OpusTags'
+  opusTags.set([0x4f, 0x70, 0x75, 0x73, 0x54, 0x61, 0x67, 0x73], 0);
   tv.setUint32(8, vendor.length, true);
   opusTags.set(vendor, 12);
   tv.setUint32(12 + vendor.length, 0, true);
@@ -1298,8 +1584,8 @@ function muxOggOpus(chunks, channels) {
 }
 
 function muxAdtsAac(chunks, channels) {
-  const freqIdx = 3; // 48000Hz
-  const profile = 1; // AAC-LC
+  const freqIdx = 3;
+  const profile = 1;
   let total = 0;
   for (const c of chunks) total += 7 + c.data.length;
 
@@ -1324,7 +1610,6 @@ async function encodeAudioBuffer(audioBuf, codecType, channels) {
   const targetRate = 48000;
   const bitrate = channels === 2 ? 80000 : 40000;
 
-  // 48kHz & 指定チャンネル数へ高速リサンプリング
   const frameLen = Math.max(1, Math.ceil(audioBuf.duration * targetRate));
   const offCtx = new OfflineAudioContext(channels, frameLen, targetRate);
   const src = offCtx.createBufferSource();
@@ -1361,7 +1646,7 @@ async function encodeAudioBuffer(audioBuf, codecType, channels) {
         bitrate
       });
 
-      const blockFrames = 4800; // 100ms単位で投入
+      const blockFrames = 4800;
       const totalSamples = rendered.length;
       for (let pos = 0; pos < totalSamples; pos += blockFrames) {
         const count = Math.min(blockFrames, totalSamples - pos);
@@ -1395,7 +1680,6 @@ async function encodeAudioBuffer(audioBuf, codecType, channels) {
   return null;
 }
 
-// Store ZIP 生成 / 読込 (外部ライブラリ不要)
 const ZIP_CRC_TABLE = (() => {
   const t = new Uint32Array(256);
   for (let i = 0; i < 256; i++) {
@@ -1429,8 +1713,8 @@ function buildZip(entries) {
     const lv = new DataView(lh.buffer);
     lv.setUint32(0, 0x04034b50, true);
     lv.setUint16(4, 20, true);
-    lv.setUint16(6, 0x0800, true); // UTF-8
-    lv.setUint16(8, 0, true); // Store
+    lv.setUint16(6, 0x0800, true);
+    lv.setUint16(8, 0, true);
     lv.setUint32(14, crc, true);
     lv.setUint32(18, data.length, true);
     lv.setUint32(22, data.length, true);
@@ -2104,7 +2388,7 @@ function bindFxEvents() {
   };
 }
 
-// ===== 12. 読込・保存💾 (ローカルJSON/ZIP読込 & Opus/AAC変換クラウドZIP書出 & クラウド読込) =====
+// ===== 12. 読込・保存💾 =====
 function updateCloudProviderUI() {
   const key = state.cloudProvider || 'r2';
   const info = CLOUD_PROVIDERS[key] || CLOUD_PROVIDERS.r2;
@@ -2181,7 +2465,6 @@ function bindStorageEvents() {
     saveMeta();
   };
 
-  // ローカルJSON / ZIP 読込
   $('btn-import-local').onchange = async (e) => {
     const file = e.target.files[0];
     const status = $('local-io-status');
@@ -2207,10 +2490,9 @@ function bindStorageEvents() {
     }
   };
 
-  // 全タブの音声をOpus / AAC（80kbpsステレオ / 40kbpsモノラル）変換してクラウド用ZIP書出
   $('btn-export-cloud-zip').onclick = async () => {
-    const codec = $('cloud-export-codec').value; // 'opus' | 'aac'
-    const channels = parseInt($('cloud-export-ch').value, 10); // 2 | 1
+    const codec = $('cloud-export-codec').value;
+    const channels = parseInt($('cloud-export-ch').value, 10);
     const status = $('cloud-export-status');
 
     try {
@@ -2233,7 +2515,6 @@ function bindStorageEvents() {
             pad.audioUrl = `./${relPath}`;
             zipEntries.push({ name: relPath, data: encoded.data });
           } else {
-            // AudioEncoder非対応環境時のフォールバック（元データ保存）
             const raw = await dbGet('audio', pad.id);
             if (raw) {
               const origExt = (pad.fileName && pad.fileName.includes('.')) ? pad.fileName.split('.').pop() : 'dat';
@@ -2359,7 +2640,6 @@ async function init() {
     () => saveMeta()
   );
 
-  // COMM 縦フェーダー & ミュート / ソロ(自パッド無視) / 切断・再接続
   const commLabel = $('comm-vol-label');
   commLabel.textContent = `${Math.round(state.commVol * 100)}%`;
   bindRackFader(
@@ -2391,7 +2671,7 @@ async function init() {
   };
 
   $('btn-comm-conn').onclick = async () => {
-    const isAlive = pc && ['connected', 'connecting', 'new'].includes(pc.connectionState);
+    const isAlive = (pc && ['connected', 'connecting', 'new'].includes(pc.connectionState)) || !!sigHelloTimer;
     if (isAlive) {
       disconnectRtc();
     } else {
@@ -2568,7 +2848,11 @@ async function init() {
     updateCloudProviderUI();
     $('modal-storage').classList.remove('hidden');
   };
+
   $('btn-comm').onclick = () => {
+    if (!$('rtc-room-input').value) {
+      $('rtc-room-input').value = state.lastRoomCode || `cue-${Math.floor(1000 + Math.random() * 9000)}`;
+    }
     $('modal-comm').classList.remove('hidden');
   };
 
@@ -2576,25 +2860,38 @@ async function init() {
     btn.onclick = () => $(btn.dataset.close).classList.add('hidden');
   });
 
-  $('btn-open-rtc-sender').onclick = () => {
+  // 合言葉方式の通信イベント
+  $('btn-rtc-gen-room').onclick = () => {
+    $('rtc-room-input').value = `cue-${Math.floor(1000 + Math.random() * 9000)}`;
+  };
+
+  $('btn-open-rtc-sender').onclick = async () => {
+    const room = $('rtc-room-input').value;
+    if (!room.trim()) return uiAlert('合言葉を入力してください');
     $('modal-comm').classList.add('hidden');
     $('modal-rtc-sender').classList.remove('hidden');
+    await startRoomConnection('sender', room);
   };
-  $('btn-open-rtc-receiver').onclick = () => {
+
+  $('btn-open-rtc-receiver').onclick = async () => {
+    const room = $('rtc-room-input').value;
+    if (!room.trim()) return uiAlert('合言葉を入力してください');
     $('modal-comm').classList.add('hidden');
     $('modal-rtc-receiver').classList.remove('hidden');
+    await startRoomConnection('receiver', room);
   };
+
   $('btn-rtc-replay').onclick = replayLastRtcConnection;
+  $('btn-rtc-disconnect-modal').onclick = () => disconnectRtc();
 
-  $('btn-rtc-create-offer').onclick = rtcCreateOffer;
-  $('btn-rtc-accept-offer').onclick = rtcAcceptOffer;
-  $('btn-rtc-apply-answer').onclick = rtcApplyAnswer;
+  $('btn-rtc-retry-s').onclick = () => startRoomConnection('sender', currentRoomCode || $('rtc-room-input').value);
+  $('btn-rtc-retry-r').onclick = () => startRoomConnection('receiver', currentRoomCode || $('rtc-room-input').value);
 
-  $('btn-rtc-copy-offer').onclick = () => {
-    uiWin().navigator.clipboard.writeText($('rtc-sender-offer-box').value);
+  $('btn-rtc-copy-room-s').onclick = () => {
+    uiWin().navigator.clipboard.writeText(currentRoomCode);
   };
-  $('btn-rtc-copy-answer').onclick = () => {
-    uiWin().navigator.clipboard.writeText($('rtc-receiver-answer-box').value);
+  $('btn-rtc-copy-room-r').onclick = () => {
+    uiWin().navigator.clipboard.writeText(currentRoomCode);
   };
 }
 
