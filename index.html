@@ -29,10 +29,10 @@
         </div>
       </header>
 
-      <!-- 受信専用モード用バー -->
-      <section id="receiver-banner" class="receiver-banner hidden">
-        <span>受信モード待機中</span>
-        <span id="receiver-status">未接続</span>
+      <!-- 通信ステータスバー（送信中 / 受信中を分かりやすく表示） -->
+      <section id="comm-banner" class="comm-banner idle">
+        <span id="comm-badge" class="comm-badge">通信: 未接続</span>
+        <span id="receiver-status" class="comm-detail">待機中</span>
       </section>
 
       <!-- 5タブ -->
@@ -52,12 +52,12 @@
         </select>
       </section>
 
-      <!-- メイン作業領域（左：3x3パッド群、右：常設Mic & Master縦トラック） -->
+      <!-- メイン作業領域（左：3x3パッド群、右：常設Mic & COMM & Master縦トラック） -->
       <main class="workspace">
         <div id="pad-grid" class="pad-grid"></div>
 
         <aside class="master-rack">
-          <!-- Mic (Input) 縦トラック -->
+          <!-- 1. Mic (Input) 縦トラック -->
           <div class="rack-channel">
             <div class="rack-title">MIC</div>
             <button id="btn-mic" class="btn-rack-toggle" title="マイク入力ON/OFF">OFF</button>
@@ -75,7 +75,22 @@
             </label>
           </div>
 
-          <!-- Master 縦トラック -->
+          <!-- 2. COMM (送信・受信) 縦トラック -->
+          <div class="rack-channel">
+            <div id="comm-rack-title" class="rack-title">COMM</div>
+            <button id="btn-comm-conn" class="btn-rack-toggle" title="切断 / 以前の接続を再接続">再接続</button>
+            <div class="rack-ms-pair">
+              <button id="btn-comm-mute" class="btn-rack-mute" title="通信音ミュート">M</button>
+              <button id="btn-comm-solo" class="btn-rack-solo" title="ソロ(自パッド無視)">S</button>
+            </div>
+            <div id="fader-comm" class="rack-fader" title="送信/受信トラック音量">
+              <div class="pad-fader-fill" style="height:66%"></div>
+              <div class="pad-fader-thumb" style="bottom:66%"></div>
+            </div>
+            <div id="comm-vol-label" class="rack-val">100%</div>
+          </div>
+
+          <!-- 3. Master 縦トラック -->
           <div class="rack-channel">
             <div class="rack-title">MASTER</div>
             <button id="btn-stop-all" class="btn-rack-stop" title="全パッド停止">全停止</button>
@@ -184,7 +199,6 @@
             <button id="btn-fx-reset" class="btn-secondary">初期値に戻す</button>
           </div>
 
-          <!-- エフェクトのかかる順番 -->
           <section class="io-block">
             <h4>エフェクトのかかる順番（左 → 右の順で適用）</h4>
             <div id="fx-order-flow" class="fx-order-flow"></div>
@@ -238,7 +252,7 @@
       </div>
     </div>
 
-    <!-- 読込・保存💾 モーダル（無料クラウド選択＋CORS許可ガイド付き） -->
+    <!-- 読込・保存💾 モーダル -->
     <div id="modal-storage" class="modal hidden">
       <div class="modal-card">
         <div class="modal-head">
@@ -246,6 +260,18 @@
           <button class="btn-close" data-close="modal-storage">✕</button>
         </div>
         <div class="modal-body">
+          <section class="io-block">
+            <h4>ローカル設定・バックアップの読込 / 書出</h4>
+            <div class="row-gap">
+              <label class="btn-primary file-btn">
+                ローカルJSON / ZIP読込 ⬆
+                <input id="btn-import-local" type="file" accept=".json,.zip,application/json,application/zip" hidden />
+              </label>
+              <button id="btn-export-json" class="btn-secondary">設定JSONのみ書出 ⬇</button>
+            </div>
+            <p id="local-io-status" class="muted"></p>
+          </section>
+
           <section class="io-block">
             <h4>STEP 1. 使う無料クラウドを選んでログイン＆CORS設定</h4>
             <p class="muted">ご自身の無料クラウド領域に音声と設定JSONを保存して連携します。</p>
@@ -276,11 +302,24 @@
           </section>
 
           <section class="io-block">
-            <h4>STEP 2. 現在の設定を書き出してクラウドへアップロード</h4>
-            <p class="muted">書き出したJSON（とOpus等の音声ファイル）を上の管理画面へアップロードし、公開URLをコピーしてください。</p>
-            <div class="row-gap">
-              <button id="btn-export-json" class="btn-secondary">現在設定JSON書出 ⬇</button>
+            <h4>STEP 2. 音声変換＆クラウド保存用パッケージ書出</h4>
+            <p class="muted">全タブのパッド設定JSONと全音声を指定フォーマットに変換し、1つのZIPとして書き出します（解凍してクラウドへアップロードしてください）。</p>
+            <div class="grid-2">
+              <label>変換コーデック
+                <select id="cloud-export-codec">
+                  <option value="opus">Opus (.opus)</option>
+                  <option value="aac">AAC (.aac)</option>
+                </select>
+              </label>
+              <label>チャンネル / ビットレート
+                <select id="cloud-export-ch">
+                  <option value="2">ステレオ 80kbps</option>
+                  <option value="1">モノラル 40kbps</option>
+                </select>
+              </label>
             </div>
+            <button id="btn-export-cloud-zip" class="btn-primary">全音声を変換してクラウド用ZIP書出 ⬇</button>
+            <p id="cloud-export-status" class="muted"></p>
           </section>
 
           <section class="io-block">
@@ -295,7 +334,7 @@
       </div>
     </div>
 
-    <!-- 通信📡 モーダル（WebRTC 送信側 / 受信側 選択） -->
+    <!-- 通信📡 モーダル（WebRTC 送信側 / 受信側 / 前回接続再現） -->
     <div id="modal-comm" class="modal hidden">
       <div class="modal-card">
         <div class="modal-head">
@@ -310,6 +349,7 @@
               <button id="btn-open-rtc-sender" class="btn-primary">送信側（音を飛ばす）</button>
               <button id="btn-open-rtc-receiver" class="btn-secondary">受信側（音を受取る）</button>
             </div>
+            <button id="btn-rtc-replay" class="btn-secondary">前回の接続を再現（再接続）</button>
             <p id="rtc-status" class="muted">状態: 未接続</p>
           </section>
         </div>
