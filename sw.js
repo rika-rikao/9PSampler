@@ -1,11 +1,13 @@
-const CACHE_NAME = 'cuepad-pwa-v1';
+const CACHE_NAME = 'cuepad-pwa-v2'; // ←更新を反映させるためv2などに変更
 const ASSETS = [
   './',
   './index.html',
   './style.css',
   './app.js',
   './manifest.json',
-  './icon.svg'
+  './icon.svg',
+  './icon-192.png',
+  './icon-512.png'
 ];
 
 self.addEventListener('install', (e) => {
