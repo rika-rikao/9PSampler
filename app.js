@@ -73,6 +73,44 @@ const REVERB_PRESETS = {
   huge: { sec: 6.0, decay: 1.5 }
 };
 
+const CLOUD_PROVIDERS = {
+  r2: {
+    loginUrl: 'https://dash.cloudflare.com/',
+    corsDocUrl: 'https://developers.cloudflare.com/r2/buckets/cors/',
+    placeholder: 'https://pub-xxxx.r2.dev/cuepad-preset.json',
+    guide: 'R2でバケットを作成 →「Settings」→「Public Development URL」を有効化し、「CORS Policy」に下の設定を貼り付けてください。',
+    corsSnippet: '[\n  {\n    "AllowedOrigins": ["*"],\n    "AllowedMethods": ["GET", "HEAD"],\n    "AllowedHeaders": ["*"]\n  }\n]'
+  },
+  supabase: {
+    loginUrl: 'https://supabase.com/dashboard',
+    corsDocUrl: 'https://supabase.com/docs/guides/storage',
+    placeholder: 'https://xxxx.supabase.co/storage/v1/object/public/cuepad/cuepad-preset.json',
+    guide: 'Storageで「Public bucket」をONにしてバケットを作成するだけで、標準でCORS読込が許可されます（設定JSON不要）。',
+    corsSnippet: ''
+  },
+  firebase: {
+    loginUrl: 'https://console.firebase.google.com/',
+    corsDocUrl: 'https://firebase.google.com/docs/storage/web/download-files#cors_configuration',
+    placeholder: 'https://firebasestorage.googleapis.com/v0/b/xxxx/o/cuepad-preset.json?alt=media',
+    guide: 'Firebase Storageを有効化後、Google Cloud Shell等で下のCORS設定を適用し、アップロードしたファイルのダウンロードURLを貼ってください。',
+    corsSnippet: '[\n  {\n    "origin": ["*"],\n    "method": ["GET"],\n    "maxAgeSeconds": 3600\n  }\n]'
+  },
+  s3: {
+    loginUrl: 'https://s3.console.aws.amazon.com/',
+    corsDocUrl: 'https://docs.aws.amazon.com/AmazonS3/latest/userguide/cors.html',
+    placeholder: 'https://my-bucket.s3.ap-northeast-1.amazonaws.com/cuepad-preset.json',
+    guide: 'バケットの「アクセス許可」からパブリック読取を許可し、「Cross-Origin Resource Sharing (CORS)」の編集欄に下の設定を貼ってください。',
+    corsSnippet: '[\n  {\n    "AllowedHeaders": ["*"],\n    "AllowedMethods": ["GET", "HEAD"],\n    "AllowedOrigins": ["*"],\n    "ExposeHeaders": []\n  }\n]'
+  },
+  custom: {
+    loginUrl: 'https://developer.mozilla.org/ja/docs/Web/HTTP/CORS',
+    corsDocUrl: 'https://developer.mozilla.org/ja/docs/Web/HTTP/CORS',
+    placeholder: 'https://your-server.example.com/cuepad-preset.json',
+    guide: 'ご自身のサーバー等でHTTPレスポンスヘッダ「Access-Control-Allow-Origin: *」を付与してファイルを公開してください。',
+    corsSnippet: 'Access-Control-Allow-Origin: *'
+  }
+};
+
 function createDefaultFx() {
   return {
     enabled: false,
@@ -113,6 +151,8 @@ function createDefaultState() {
     masterVol: 1.0,
     micVol: 1.0,
     micMonitor: false,
+    cloudProvider: 'r2',
+    cloudUrl: '',
     micFx: createDefaultFx(),
     tabs: Array.from({ length: TAB_COUNT }, (_, t) => ({
       name: `Set ${t + 1}`,
@@ -292,31 +332,23 @@ function createFxChain(ctx, fxConfig) {
   input.connect(wetEntry);
   wetGain.connect(output);
 
-  // 1. EQ
   const eqLow = ctx.createBiquadFilter(); eqLow.type = 'lowshelf';
   const eqMid = ctx.createBiquadFilter(); eqMid.type = 'peaking'; eqMid.Q.value = 1.0;
   const eqHigh = ctx.createBiquadFilter(); eqHigh.type = 'highshelf';
   eqLow.connect(eqMid);
   eqMid.connect(eqHigh);
 
-  // 2. Comp
   const comp = ctx.createDynamicsCompressor();
-
-  // 3. Dist
   const dist = ctx.createWaveShaper();
   dist.oversample = '2x';
 
-  // 4. BitCrusher
   const crusherNode = workletLoaded ? new AudioWorkletNode(ctx, 'cuepad-crusher') : ctx.createGain();
-
-  // 5. Pitch & Formant (±50)
   const pitchNode = workletLoaded ? new AudioWorkletNode(ctx, 'cuepad-pitch') : ctx.createGain();
   const formant = ctx.createBiquadFilter();
   formant.type = 'peaking';
   formant.Q.value = 2.0;
   pitchNode.connect(formant);
 
-  // 6. Space (DelayとReverbをそれぞれ正規Dry/Wetバランス化)
   const spaceIn = ctx.createGain();
   const delayDry = ctx.createGain();
   const delay = ctx.createDelay(1.0);
@@ -424,7 +456,6 @@ function applyFxParamsToChain(chain, fx) {
     }
   }
 
-  // Delay & Reverb の Dry/Wet ミックス比率（合計1.0になるよう調整）
   const dMix = Math.max(0, Math.min(1, fx.delayMix));
   chain.delay.delayTime.setTargetAtTime(fx.delayTime, now, 0.02);
   chain.delayDry.gain.setTargetAtTime(1 - dMix, now, 0.02);
@@ -564,7 +595,6 @@ async function togglePad(pad, forceStartAt = null, forceOneShotForPlaylist = fal
     src.start(now, offset);
   } else {
     src.loop = false;
-    // 1shotでもA-B区間(B点)を再生終端として共用
     const endTarget = (offset < b) ? b : buffer.duration;
     const playDur = Math.max(0.02, endTarget - offset);
     src.start(now, offset, playDur);
@@ -810,7 +840,7 @@ async function toggleMic() {
   }
 }
 
-// ===== 6. PiP（Document PiP時はapp-shellごと移動しuiDoc()で完全動作） =====
+// ===== 6. PiP =====
 let pipRaf = null;
 
 function updateMediaSessionMeta(pad) {
@@ -1178,7 +1208,6 @@ function renderGrid() {
       </div>
     `;
 
-    // 1SHOT / LOOP 直接切替ボタン
     const modeBtn = trigger.querySelector('.pad-badge');
     modeBtn.addEventListener('pointerdown', (e) => e.stopPropagation());
     modeBtn.addEventListener('click', (e) => {
@@ -1188,7 +1217,6 @@ function renderGrid() {
       renderGrid();
     });
 
-    // パッド上の FX ON/OFF ボタン
     const fxBtn = trigger.querySelector('.pad-fx-btn');
     fxBtn.addEventListener('pointerdown', (e) => e.stopPropagation());
     fxBtn.addEventListener('click', (e) => {
@@ -1203,7 +1231,6 @@ function renderGrid() {
       renderGrid();
     });
 
-    // パッド設定ボタン
     const editBtn = trigger.querySelector('.pad-edit-btn');
     editBtn.addEventListener('pointerdown', (e) => e.stopPropagation());
     editBtn.addEventListener('click', (e) => {
@@ -1211,7 +1238,6 @@ function renderGrid() {
       openPadEditor(pad);
     });
 
-    // パッド上のシークバー操作
     const progWrap = trigger.querySelector('.pad-progress');
     const progBar = trigger.querySelector('.pad-progress-bar');
     const seekOnPad = async (clientX, shouldPlay) => {
@@ -1240,7 +1266,6 @@ function renderGrid() {
       }
     });
 
-    // パッド本体：ロングタップまたは右クリックで設定モーダル、通常タップで即時再生/停止
     let padLongTimer = null;
     const cancelPadLong = () => {
       if (padLongTimer) {
@@ -1453,7 +1478,6 @@ function drawWaveform() {
   const loopA = parseFloat($('edit-loop-a').value) || 0;
   const loopB = parseFloat($('edit-loop-b').value) || dur;
 
-  // 1shot / loop どちらでもA-B共用区間を描画
   const xA = secToX(loopA);
   const xB = secToX(loopB);
   ctx.fillStyle = 'rgba(0, 230, 118, 0.22)';
@@ -1630,16 +1654,54 @@ function bindFxEvents() {
   };
 }
 
-// ===== 11. クラウドJSON一括読込 & 設定書出 =====
-function bindCloudAndIoEvents() {
+// ===== 11. クラウドガイド更新・読込・保存💾 =====
+function updateCloudProviderUI() {
+  const key = state.cloudProvider || 'r2';
+  const info = CLOUD_PROVIDERS[key] || CLOUD_PROVIDERS.r2;
+  $('cloud-provider').value = key;
+  $('cloud-login-link').href = info.loginUrl;
+  $('cloud-cors-doc').href = info.corsDocUrl;
+  $('cloud-guide-text').textContent = info.guide;
+  $('cloud-url').placeholder = info.placeholder;
+
+  const wrap = $('cloud-cors-snippet-wrap');
+  if (info.corsSnippet) {
+    wrap.classList.remove('hidden');
+    $('cloud-cors-snippet').textContent = info.corsSnippet;
+  } else {
+    wrap.classList.add('hidden');
+  }
+}
+
+function bindStorageEvents() {
+  $('cloud-provider').onchange = (e) => {
+    state.cloudProvider = e.target.value;
+    saveMeta();
+    updateCloudProviderUI();
+  };
+
+  $('btn-copy-cors').onclick = () => {
+    uiWin().navigator.clipboard.writeText($('cloud-cors-snippet').textContent);
+    $('cloud-status').textContent = 'CORS設定用テキストをコピーしました！';
+  };
+
+  $('cloud-url').oninput = (e) => {
+    state.cloudUrl = e.target.value;
+    saveMeta();
+  };
+
   $('btn-load-cloud').onclick = async () => {
     const url = $('cloud-url').value.trim();
     const status = $('cloud-status');
     if (!url) return;
 
+    state.cloudUrl = url;
+    saveMeta();
+
     try {
       status.textContent = 'プリセット取得中...';
       const res = await fetch(url);
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const json = await res.json();
       if (!json.tabs) throw new Error('不正なプリセット形式です');
 
@@ -1655,6 +1717,7 @@ function bindCloudAndIoEvents() {
           if (src.audioUrl) {
             status.textContent = `音声取得中: ${dst.name}...`;
             const audioRes = await fetch(src.audioUrl);
+            if (!audioRes.ok) throw new Error(`音声取得失敗 (${src.audioUrl})`);
             const arrBuf = await audioRes.arrayBuffer();
             await dbSet('audio', dst.id, arrBuf);
             bufferCache.delete(dst.id);
@@ -1669,7 +1732,7 @@ function bindCloudAndIoEvents() {
       updatePlaylistUI();
       status.textContent = 'クラウド読込完了！';
     } catch (e) {
-      status.textContent = `エラー: ${e.message}`;
+      status.textContent = `エラー: ${e.message}（CORS許可やURLを確認してください）`;
     }
   };
 
@@ -1706,14 +1769,13 @@ async function init() {
   updatePlaylistUI();
   syncFxUiFromState();
   bindFxEvents();
-  bindCloudAndIoEvents();
+  bindStorageEvents();
   progressLoop();
 
   $('btn-mic').onclick = toggleMic;
   $('btn-pip').onclick = togglePiP;
   $('btn-stop-all').onclick = stopAllPads;
 
-  // マイクFX ON/OFF と マイクFX設定
   $('btn-mic-fx-toggle').onclick = async () => {
     await ensureAudio();
     state.micFx = normalizeFx(state.micFx);
@@ -1737,7 +1799,6 @@ async function init() {
     $('modal-fx').classList.remove('hidden');
   };
 
-  // 右側常設縦フェーダー（Mic / Master）
   bindRackFader(
     $('fader-mic'),
     2.0,
@@ -1777,7 +1838,6 @@ async function init() {
     saveMeta();
   };
 
-  // 連続再生コントロール
   $('btn-pl-toggle').onclick = () => {
     if (playlistState.active) stopPlaylist(true);
     else startPlaylist(state.activeTab);
@@ -1788,7 +1848,6 @@ async function init() {
   };
   $('btn-pl-prev').onclick = () => playPrevInPlaylist();
 
-  // 波形操作 & ズーム & ターゲットボックス選択
   const waveCanvas = $('wave-canvas');
   const seekFromWave = (clientX) => {
     if (!editingBuffer || !editingPad) return;
@@ -1917,15 +1976,14 @@ async function init() {
     drawWaveform();
   };
 
-  $('btn-io').onclick = () => {
-    $('edit-tab-name').value = state.tabs[state.activeTab].name;
-    $('modal-io').classList.remove('hidden');
+  // ヘッダーの「読込・保存💾」「通信📡」モーダル開く
+  $('btn-storage').onclick = () => {
+    $('cloud-url').value = state.cloudUrl || '';
+    updateCloudProviderUI();
+    $('modal-storage').classList.remove('hidden');
   };
-
-  $('btn-rename-tab').onclick = () => {
-    state.tabs[state.activeTab].name = $('edit-tab-name').value || `Set ${state.activeTab + 1}`;
-    saveMeta();
-    renderTabs();
+  $('btn-comm').onclick = () => {
+    $('modal-comm').classList.remove('hidden');
   };
 
   qsa('.btn-close').forEach((btn) => {
@@ -1934,11 +1992,11 @@ async function init() {
 
   // WebRTC モーダル切り替え＆実行ボタン
   $('btn-open-rtc-sender').onclick = () => {
-    $('modal-io').classList.add('hidden');
+    $('modal-comm').classList.add('hidden');
     $('modal-rtc-sender').classList.remove('hidden');
   };
   $('btn-open-rtc-receiver').onclick = () => {
-    $('modal-io').classList.add('hidden');
+    $('modal-comm').classList.add('hidden');
     $('modal-rtc-receiver').classList.remove('hidden');
   };
 
