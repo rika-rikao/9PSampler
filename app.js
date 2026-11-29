@@ -119,10 +119,36 @@ async function getDecodedBuffer(padId) {
   const raw = await dbGet('audio', padId);
   if (!raw) return null;
   ensureAudio();
-  // slice(0)でArrayBufferのdetachを防止
   const buf = await audioCtx.decodeAudioData(raw.slice(0));
   bufferCache.set(padId, buf);
   return buf;
+}
+
+// ファイル読み込み共通関数（ローカル選択 & D&D共用）
+async function loadAudioFileToPad(pad, file) {
+  if (!pad || !file) return null;
+  try {
+    const arrBuf = await file.arrayBuffer();
+    ensureAudio();
+    const decoded = await audioCtx.decodeAudioData(arrBuf.slice(0));
+
+    await dbSet('audio', pad.id, arrBuf);
+    bufferCache.set(pad.id, decoded);
+
+    pad.hasAudio = true;
+    pad.fileName = file.name;
+    if (!pad.name || /^Pad \d+$/.test(pad.name)) {
+      pad.name = file.name.replace(/\.[^.]+$/, '');
+    }
+    pad.loopB = Number(decoded.duration.toFixed(2));
+
+    saveMeta();
+    renderGrid();
+    return decoded;
+  } catch (err) {
+    alert(`音声ファイルの読み込みに失敗しました: ${err.message}`);
+    return null;
+  }
 }
 
 // パッド再生・停止
@@ -169,7 +195,6 @@ async function togglePad(pad, forceStartAt = null) {
   } else {
     src.loop = false;
     src.start(now, offset);
-    // 単発再生の終わり際にフェードアウト予約
     const remain = buffer.duration - offset;
     if (pad.fadeOut > 0 && remain > pad.fadeOut) {
       gain.gain.setValueAtTime(targetVol, now + remain - pad.fadeOut);
@@ -244,9 +269,7 @@ async function toggleMic() {
       micMonitorGain.gain.value = document.getElementById('mic-monitor').checked ? 1 : 0;
 
       micSource.connect(micGain);
-      // 配信バスへは常に流す
       micGain.connect(broadcastBus);
-      // 自分の端末スピーカーには「自音戻し」がONの時だけ流す
       micGain.connect(micMonitorGain);
       micMonitorGain.connect(localMonitorGain);
 
@@ -283,7 +306,6 @@ async function togglePiP() {
     return;
   }
 
-  // Canvasアニメーション（PiP生かし用）
   const drawPip = () => {
     ctx.fillStyle = '#0f111a';
     ctx.fillRect(0, 0, canvas.width, canvas.height);
@@ -302,7 +324,6 @@ async function togglePiP() {
   isPipActive = true;
   drawPip();
 
-  // ローカル出力先をPiPのVideoへ切り替え（二重再生防止）
   try { localMonitorGain.disconnect(audioCtx.destination); } catch {}
   localMonitorGain.connect(pipStreamDest);
 
@@ -342,8 +363,15 @@ function exitPipCleanup() {
 
 document.getElementById('pip-video').addEventListener('leavepictureinpicture', exitPipCleanup);
 
-// ===== 6. WebRTC (サーバーレス手動SDP交換 & 音楽向けOpusステレオ設定) =====
+// ===== 6. WebRTC (送信側 / 受信側 分離モーダル対応) =====
 let pc = null;
+
+function setRtcStatusAll(text) {
+  document.getElementById('rtc-status').textContent = `状態: ${text}`;
+  document.getElementById('rtc-sender-status').textContent = `状態: ${text}`;
+  document.getElementById('rtc-receiver-status').textContent = `状態: ${text}`;
+  document.getElementById('receiver-status').textContent = text;
+}
 
 function boostOpusSdp(sdp) {
   return sdp.replace(
@@ -363,9 +391,7 @@ function createPeer() {
     iceServers: [{ urls: 'stun:stun.l.google.com:19302' }]
   });
   pc.onconnectionstatechange = () => {
-    const st = pc.connectionState;
-    document.getElementById('rtc-status').textContent = `状態: ${st}`;
-    document.getElementById('receiver-status').textContent = st;
+    setRtcStatusAll(pc.connectionState);
   };
   pc.ontrack = (ev) => {
     const remoteAudio = document.getElementById('rtc-remote-audio');
@@ -399,13 +425,13 @@ async function rtcCreateOffer() {
   await peer.setLocalDescription(offer);
   await gatherIceComplete(peer);
 
-  document.getElementById('rtc-sdp-box').value = JSON.stringify(peer.localDescription);
-  document.getElementById('rtc-status').textContent = '状態: Offer生成済み（相手に渡してください）';
+  document.getElementById('rtc-sender-offer-box').value = JSON.stringify(peer.localDescription);
+  setRtcStatusAll('Offer生成済み（受信側へ渡してください）');
 }
 
 async function rtcAcceptOffer() {
-  const txt = document.getElementById('rtc-sdp-box').value.trim();
-  if (!txt) return alert('Offerテキストを貼り付けてください');
+  const txt = document.getElementById('rtc-receiver-offer-box').value.trim();
+  if (!txt) return alert('送信側のOfferテキストを貼り付けてください');
   const peer = createPeer();
   await peer.setRemoteDescription(JSON.parse(txt));
   const answer = await peer.createAnswer();
@@ -413,20 +439,30 @@ async function rtcAcceptOffer() {
   await peer.setLocalDescription(answer);
   await gatherIceComplete(peer);
 
-  document.getElementById('rtc-sdp-box').value = JSON.stringify(peer.localDescription);
-  document.getElementById('rtc-status').textContent = '状態: Answer生成済み（送信側に返してください）';
+  document.getElementById('rtc-receiver-answer-box').value = JSON.stringify(peer.localDescription);
+  setRtcStatusAll('Answer生成済み（送信側へ返してください）');
 }
 
 async function rtcApplyAnswer() {
-  const txt = document.getElementById('rtc-sdp-box').value.trim();
-  if (!txt || !pc) return alert('先にOfferを作成し、相手のAnswerを貼ってください');
+  const txt = document.getElementById('rtc-sender-answer-box').value.trim();
+  if (!txt || !pc) return alert('先にOfferを作成し、受信側のAnswerを貼り付けてください');
   await pc.setRemoteDescription(JSON.parse(txt));
-  document.getElementById('rtc-status').textContent = '状態: 接続試行中...';
+  setRtcStatusAll('接続試行中...');
 }
 
-// ===== 7. UI 描画 & マルチタッチフェーダー =====
+// ===== 7. UI 描画 & マルチタッチフェーダー & タブ長押し/右クリック =====
 function saveMeta() {
   dbSet('meta', 'appState', state);
+}
+
+function renameTabPrompt(idx) {
+  const current = state.tabs[idx].name;
+  const next = prompt(`タブ ${idx + 1} の名前を入力してください`, current);
+  if (next !== null) {
+    state.tabs[idx].name = next.trim() || `Set ${idx + 1}`;
+    saveMeta();
+    renderTabs();
+  }
 }
 
 function renderTabs() {
@@ -436,7 +472,40 @@ function renderTabs() {
     const btn = document.createElement('button');
     btn.className = `tab-btn ${idx === state.activeTab ? 'active' : ''}`;
     btn.textContent = tab.name;
+
+    let longPressTimer = null;
+    let didLongPress = false;
+
+    const cancelLongPress = () => {
+      if (longPressTimer) {
+        clearTimeout(longPressTimer);
+        longPressTimer = null;
+      }
+    };
+
+    btn.addEventListener('pointerdown', (e) => {
+      if (e.button === 2) return;
+      didLongPress = false;
+      longPressTimer = setTimeout(() => {
+        didLongPress = true;
+        renameTabPrompt(idx);
+      }, 500);
+    });
+    btn.addEventListener('pointerup', cancelLongPress);
+    btn.addEventListener('pointerleave', cancelLongPress);
+    btn.addEventListener('pointercancel', cancelLongPress);
+
+    btn.addEventListener('contextmenu', (e) => {
+      e.preventDefault();
+      cancelLongPress();
+      renameTabPrompt(idx);
+    });
+
     btn.onclick = () => {
+      if (didLongPress) {
+        didLongPress = false;
+        return;
+      }
       state.activeTab = idx;
       saveMeta();
       renderTabs();
@@ -456,13 +525,37 @@ function renderGrid() {
     cell.className = `pad-cell ${pad.hasAudio ? '' : 'empty'} ${activeVoices.has(pad.id) ? 'playing' : ''}`;
     cell.dataset.padId = pad.id;
 
+    // パッドへのファイルD&D登録
+    cell.addEventListener('dragenter', (e) => {
+      e.preventDefault();
+      cell.classList.add('drag-over');
+    });
+    cell.addEventListener('dragover', (e) => {
+      e.preventDefault();
+      e.dataTransfer.dropEffect = 'copy';
+      cell.classList.add('drag-over');
+    });
+    cell.addEventListener('dragleave', (e) => {
+      if (!cell.contains(e.relatedTarget)) {
+        cell.classList.remove('drag-over');
+      }
+    });
+    cell.addEventListener('drop', async (e) => {
+      e.preventDefault();
+      cell.classList.remove('drag-over');
+      const file = e.dataTransfer.files && e.dataTransfer.files[0];
+      if (file) {
+        await loadAudioFileToPad(pad, file);
+      }
+    });
+
     // 左側：パッド本体
     const trigger = document.createElement('div');
     trigger.className = 'pad-trigger';
     trigger.innerHTML = `
       <div class="pad-top">
-        <span class="pad-badge">${pad.mode === 'loop' ? 'LOOP' : '1SHOT'}</span>
-        <button class="pad-edit-btn">⚙</button>
+        <span class="pad-badge ${pad.mode === 'loop' ? 'loop' : ''}">${pad.mode === 'loop' ? 'LOOP' : '1SHOT'}</span>
+        <button class="pad-edit-btn" title="パッド設定">⚙</button>
       </div>
       <div class="pad-name">${escapeHtml(pad.name)}</div>
       <div class="pad-progress"><div class="pad-progress-bar"></div></div>
@@ -491,15 +584,16 @@ function renderGrid() {
     const pct = Math.max(0, Math.min(1, pad.volume)) * 100;
     fader.innerHTML = `
       <div class="pad-fader-fill" style="height:${pct}%"></div>
-      <div class="pad-fader-thumb" style="bottom:${pct}%"></div>
+      <div class="pad-fader-thumb" style="bottom:clamp(10px, ${pct}%, calc(100% - 10px))"></div>
     `;
 
     const updateVolFromPointer = (clientY) => {
       const rect = fader.getBoundingClientRect();
       const ratio = Math.max(0, Math.min(1, (rect.bottom - clientY) / rect.height));
       pad.volume = Number(ratio.toFixed(2));
-      fader.querySelector('.pad-fader-fill').style.height = `${ratio * 100}%`;
-      fader.querySelector('.pad-fader-thumb').style.bottom = `${ratio * 100}%`;
+      const newPct = ratio * 100;
+      fader.querySelector('.pad-fader-fill').style.height = `${newPct}%`;
+      fader.querySelector('.pad-fader-thumb').style.bottom = `clamp(10px, ${newPct}%, calc(100% - 10px))`;
 
       const v = activeVoices.get(pad.id);
       if (v && audioCtx) {
@@ -598,7 +692,6 @@ function drawWaveform() {
     ctx.fillRect(i, (1 + min) * amp, 1, Math.max(1, (max - min) * amp));
   }
 
-  // A-B区間と開始位置マーカー
   const dur = editingBuffer.duration;
   const startSec = parseFloat(document.getElementById('edit-start').value) || 0;
   const loopA = parseFloat(document.getElementById('edit-loop-a').value) || 0;
@@ -615,7 +708,6 @@ function drawWaveform() {
   ctx.fillRect(xS, 0, 3, h);
 }
 
-// 波形ドラッグでスクロール送り（開始位置設定＆再生中ならシーク）
 const waveCanvas = document.getElementById('wave-canvas');
 const seekFromWave = (clientX) => {
   if (!editingBuffer || !editingPad) return;
@@ -640,25 +732,14 @@ waveCanvas.addEventListener('pointermove', (e) => {
 document.getElementById('edit-file').addEventListener('change', async (e) => {
   const file = e.target.files[0];
   if (!file || !editingPad) return;
-  const arrBuf = await file.arrayBuffer();
-  ensureAudio();
-  const decoded = await audioCtx.decodeAudioData(arrBuf.slice(0));
-
-  await dbSet('audio', editingPad.id, arrBuf);
-  bufferCache.set(editingPad.id, decoded);
-
-  editingPad.hasAudio = true;
-  editingPad.fileName = file.name;
-  editingPad.name = editingPad.name.startsWith('Pad ') ? file.name.replace(/\.[^.]+$/, '') : editingPad.name;
-  editingPad.loopB = Number(decoded.duration.toFixed(2));
+  const decoded = await loadAudioFileToPad(editingPad, file);
+  if (!decoded) return;
 
   document.getElementById('edit-name').value = editingPad.name;
   document.getElementById('edit-loop-b').value = editingPad.loopB;
   document.getElementById('edit-file-info').textContent = `${file.name} (${decoded.duration.toFixed(1)}s)`;
   editingBuffer = decoded;
   drawWaveform();
-  saveMeta();
-  renderGrid();
 });
 
 document.getElementById('btn-save-pad').onclick = () => {
@@ -803,12 +884,25 @@ async function init() {
     document.getElementById(id).addEventListener('change', drawWaveform);
   });
 
-  // WebRTCボタン
+  // WebRTC モーダル切り替え＆実行ボタン
+  document.getElementById('btn-open-rtc-sender').onclick = () => {
+    document.getElementById('modal-io').classList.add('hidden');
+    document.getElementById('modal-rtc-sender').classList.remove('hidden');
+  };
+  document.getElementById('btn-open-rtc-receiver').onclick = () => {
+    document.getElementById('modal-io').classList.add('hidden');
+    document.getElementById('modal-rtc-receiver').classList.remove('hidden');
+  };
+
   document.getElementById('btn-rtc-create-offer').onclick = rtcCreateOffer;
   document.getElementById('btn-rtc-accept-offer').onclick = rtcAcceptOffer;
   document.getElementById('btn-rtc-apply-answer').onclick = rtcApplyAnswer;
-  document.getElementById('btn-rtc-copy').onclick = () => {
-    navigator.clipboard.writeText(document.getElementById('rtc-sdp-box').value);
+
+  document.getElementById('btn-rtc-copy-offer').onclick = () => {
+    navigator.clipboard.writeText(document.getElementById('rtc-sender-offer-box').value);
+  };
+  document.getElementById('btn-rtc-copy-answer').onclick = () => {
+    navigator.clipboard.writeText(document.getElementById('rtc-receiver-answer-box').value);
   };
 }
 
