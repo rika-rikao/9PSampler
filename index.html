@@ -8,9 +8,6 @@
   <title>CuePad PWA Sampler</title>
   <link rel="manifest" href="./manifest.json" />
   <link rel="icon" href="./icon.svg" type="image/svg+xml" />
-  <link rel="manifest" href="./manifest.json" />
-  <link rel="icon" href="./icon.svg" type="image/svg+xml" />
-  <link rel="apple-touch-icon" href="./icon-192.png" />
   <link rel="stylesheet" href="./style.css" />
 </head>
 <body>
@@ -25,7 +22,7 @@
       </div>
     </header>
 
-    <!-- 受信専用モード用バー（URLに ?mode=receiver がある時や受信開始時に表示） -->
+    <!-- 受信専用モード用バー -->
     <section id="receiver-banner" class="receiver-banner hidden">
       <span>受信モード待機中</span>
       <span id="receiver-status">未接続</span>
@@ -75,7 +72,7 @@
         <!-- 波形＆スクロール送り（シーク / A-B点確認） -->
         <div class="wave-wrap">
           <canvas id="wave-canvas" width="600" height="120"></canvas>
-          <div class="wave-hint">波形を左右にドラッグでスクロール送り（開始位置調整）</div>
+          <div class="wave-hint">波形を左右にドラッグでスクロール送り（カーソル位置調整）</div>
         </div>
 
         <div class="grid-2">
@@ -85,7 +82,7 @@
               <option value="loop">A-Bループ再生</option>
             </select>
           </label>
-          <label>開始位置 (秒)
+          <label>カーソル現在位置 (秒)
             <input id="edit-start" type="number" min="0" step="0.05" value="0" />
           </label>
         </div>
@@ -117,7 +114,7 @@
     </div>
   </div>
 
-  <!-- 連携 / クラウド / WebRTC モーダル -->
+  <!-- 連携 / クラウド / WebRTC選択 モーダル -->
   <div id="modal-io" class="modal hidden">
     <div class="modal-card">
       <div class="modal-head">
@@ -136,7 +133,7 @@
         </section>
 
         <section class="io-block">
-          <h4>2. タブ名変更</h4>
+          <h4>2. タブ名変更（タブの長押し / 右クリックでも変更可）</h4>
           <div class="row-gap">
             <input id="edit-tab-name" type="text" placeholder="現在のタブ名" />
             <button id="btn-rename-tab" class="btn-secondary">変更</button>
@@ -144,19 +141,71 @@
         </section>
 
         <section class="io-block">
-          <h4>3. WebRTC 音声送信 / 受信（PC・他端末連携）</h4>
-          <p class="muted">同じURLを開いたPCブラウザ等へ、サンプラー音＋マイク音を低遅延ステレオ送信します。</p>
-          <div class="row-gap">
-            <button id="btn-rtc-create-offer" class="btn-primary">① 送信Offer作成</button>
-            <button id="btn-rtc-accept-offer" class="btn-secondary">受信側: Offer読込→Answer作成</button>
-          </div>
-          <textarea id="rtc-sdp-box" rows="4" placeholder="ここにOffer / Answerのテキストを貼り付け＆コピー"></textarea>
-          <div class="row-gap">
-            <button id="btn-rtc-apply-answer" class="btn-primary">② 送信側: Answer適用（接続）</button>
-            <button id="btn-rtc-copy" class="btn-secondary">テキストコピー</button>
+          <h4>3. 他端末連携（WebRTC 音声送受信）</h4>
+          <p class="muted">サンプラー音＋マイク音を他端末（PCブラウザ等）へ低遅延ステレオ送信します。役割を選択してください。</p>
+          <div class="grid-2">
+            <button id="btn-open-rtc-sender" class="btn-primary">送信側（音を飛ばす）</button>
+            <button id="btn-open-rtc-receiver" class="btn-secondary">受信側（音を受取る）</button>
           </div>
           <p id="rtc-status" class="muted">状態: 未接続</p>
         </section>
+      </div>
+    </div>
+  </div>
+
+  <!-- WebRTC 送信側モーダル -->
+  <div id="modal-rtc-sender" class="modal hidden">
+    <div class="modal-card">
+      <div class="modal-head">
+        <h3>送信側：音を飛ばす手順</h3>
+        <button class="btn-close" data-close="modal-rtc-sender">✕</button>
+      </div>
+      <div class="modal-body">
+        <section class="io-block">
+          <h4>STEP 1. 接続用Offerを作成して相手に送る</h4>
+          <p class="muted">ボタンを押して生成されたテキストをコピーし、受信側の端末に送ってください。</p>
+          <div class="row-gap">
+            <button id="btn-rtc-create-offer" class="btn-primary">Offerを作成</button>
+            <button id="btn-rtc-copy-offer" class="btn-secondary">Offerをコピー</button>
+          </div>
+          <textarea id="rtc-sender-offer-box" rows="3" readonly placeholder="ここにOfferテキストが生成されます"></textarea>
+        </section>
+
+        <section class="io-block">
+          <h4>STEP 2. 受信側のAnswerを貼り付けて接続</h4>
+          <p class="muted">受信側から返ってきたAnswerテキストを貼り付け、「接続する」を押してください。</p>
+          <textarea id="rtc-sender-answer-box" rows="3" placeholder="受信側のAnswerテキストをここに貼り付け"></textarea>
+          <button id="btn-rtc-apply-answer" class="btn-primary">Answerを適用して接続する</button>
+        </section>
+
+        <p id="rtc-sender-status" class="muted">状態: 未接続</p>
+      </div>
+    </div>
+  </div>
+
+  <!-- WebRTC 受信側モーダル -->
+  <div id="modal-rtc-receiver" class="modal hidden">
+    <div class="modal-card">
+      <div class="modal-head">
+        <h3>受信側：音を受取る手順</h3>
+        <button class="btn-close" data-close="modal-rtc-receiver">✕</button>
+      </div>
+      <div class="modal-body">
+        <section class="io-block">
+          <h4>STEP 1. 送信側のOfferを貼り付けてAnswerを作成</h4>
+          <p class="muted">送信側から届いたOfferテキストを下に貼り付け、「Offer読込→Answer作成」を押してください。</p>
+          <textarea id="rtc-receiver-offer-box" rows="3" placeholder="送信側のOfferテキストをここに貼り付け"></textarea>
+          <button id="btn-rtc-accept-offer" class="btn-primary">Offer読込 → Answer作成</button>
+        </section>
+
+        <section class="io-block">
+          <h4>STEP 2. 生成されたAnswerを送信側へ返す</h4>
+          <p class="muted">下のテキストをコピーして送信側端末へ送り、相手が適用すると音声受信が始まります。</p>
+          <textarea id="rtc-receiver-answer-box" rows="3" readonly placeholder="ここにAnswerテキストが生成されます"></textarea>
+          <button id="btn-rtc-copy-answer" class="btn-secondary">Answerをコピー</button>
+        </section>
+
+        <p id="rtc-receiver-status" class="muted">状態: 未接続</p>
       </div>
     </div>
   </div>
