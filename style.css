@@ -37,7 +37,7 @@ body {
   display: flex;
   flex-direction: column;
   height: 100dvh;
-  max-width: 780px;
+  max-width: 820px;
   margin: 0 auto;
   padding: 6px;
   gap: 6px;
@@ -67,15 +67,29 @@ body {
 }
 .btn-chip.on { background: var(--ok); color: #000; border-color: var(--ok); }
 
-.receiver-banner {
-  background: #233044;
-  border: 1px solid var(--accent);
+/* 通信ステータスバー */
+.comm-banner {
+  background: var(--panel);
+  border: 1px solid #2f3652;
   border-radius: 8px;
-  padding: 6px 10px;
+  padding: 5px 10px;
   display: flex;
   justify-content: space-between;
+  align-items: center;
   font-size: 12px;
 }
+.comm-banner.sending {
+  background: #2e1925;
+  border-color: var(--active);
+}
+.comm-banner.receiving {
+  background: #142d26;
+  border-color: var(--ok);
+}
+.comm-badge { font-weight: 800; color: var(--muted); }
+.comm-banner.sending .comm-badge { color: var(--active); }
+.comm-banner.receiving .comm-badge { color: var(--ok); }
+.comm-detail { color: var(--text); font-size: 11px; }
 
 .tab-bar {
   display: grid;
@@ -164,7 +178,7 @@ body {
   font-size: 11px;
 }
 
-/* 左パッド群 + 右常設ミキサー縦トラック */
+/* 左パッド群 + 右常設3列ミキサー縦トラック */
 .workspace {
   flex: 1;
   display: flex;
@@ -183,10 +197,10 @@ body {
 }
 
 .master-rack {
-  width: 108px;
+  width: 148px;
   flex-shrink: 0;
   display: grid;
-  grid-template-columns: 1fr 1fr;
+  grid-template-columns: repeat(3, 1fr);
   gap: 4px;
   background: var(--panel);
   padding: 5px 4px;
@@ -203,11 +217,13 @@ body {
 }
 
 .rack-title {
-  font-size: 10px;
+  font-size: 9px;
   font-weight: 800;
   color: var(--muted);
-  letter-spacing: 0.4px;
+  letter-spacing: 0.3px;
 }
+.rack-title.sending { color: var(--active); }
+.rack-title.receiving { color: var(--ok); }
 
 .rack-fx-pair {
   display: flex;
@@ -215,10 +231,18 @@ body {
   gap: 3px;
   width: 100%;
 }
+.rack-ms-pair {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 3px;
+  width: 100%;
+}
 
 .btn-rack-toggle,
 .btn-rack-fx,
 .btn-rack-fx-edit,
+.btn-rack-mute,
+.btn-rack-solo,
 .btn-rack-stop {
   width: 100%;
   border-radius: 6px;
@@ -235,6 +259,21 @@ body {
   background: var(--ok);
   color: #081018;
   border-color: var(--ok);
+}
+.btn-rack-toggle.disconnect {
+  background: #442230;
+  border-color: var(--active);
+  color: #fff;
+}
+.btn-rack-mute.on {
+  background: var(--active);
+  border-color: var(--active);
+  color: #fff;
+}
+.btn-rack-solo.on {
+  background: #ffab00;
+  border-color: #ffab00;
+  color: #081018;
 }
 .btn-rack-stop {
   background: var(--active);
@@ -414,7 +453,6 @@ body {
   line-height: 1.2;
 }
 
-/* 操作可能なパッドシークバー */
 .pad-progress {
   height: 14px;
   display: flex;
@@ -437,7 +475,6 @@ body {
   pointer-events: none;
 }
 
-/* 自作マルチタッチ縦フェーダー（ミキサー風ツマミ付き） */
 .pad-fader {
   width: 32px;
   background: #121523;
@@ -491,7 +528,6 @@ body {
   box-shadow: 0 0 4px rgba(0, 229, 255, 0.6);
 }
 
-/* モーダル */
 .modal {
   position: fixed;
   inset: 0;
@@ -519,7 +555,7 @@ body {
 .btn-close { background: none; border: none; color: var(--text); font-size: 18px; cursor: pointer; }
 
 .modal-body { display: flex; flex-direction: column; gap: 10px; font-size: 13px; }
-.modal-body label:not(.inline-check) { display: flex; flex-direction: column; gap: 4px; color: var(--muted); }
+.modal-body label:not(.inline-check):not(.file-btn) { display: flex; flex-direction: column; gap: 4px; color: var(--muted); }
 .inline-check { display: flex; align-items: center; gap: 6px; color: var(--text); font-size: 13px; cursor: pointer; }
 .modal-body input:not([type="checkbox"]):not([type="range"]), .modal-body select, .modal-body textarea {
   background: #101320;
