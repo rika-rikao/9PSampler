@@ -24,7 +24,8 @@
         <div class="brand">CuePad</div>
         <div class="top-actions">
           <button id="btn-pip" class="btn-chip" title="ミニ画面 / フロート再生">PiP</button>
-          <button id="btn-io" class="btn-chip">連携 / 保存</button>
+          <button id="btn-storage" class="btn-chip" title="クラウド読込・保存">読込・保存💾</button>
+          <button id="btn-comm" class="btn-chip" title="他端末と音声通信">通信📡</button>
         </div>
       </header>
 
@@ -237,35 +238,74 @@
       </div>
     </div>
 
-    <!-- 連携 / クラウド / WebRTC選択 モーダル -->
-    <div id="modal-io" class="modal hidden">
+    <!-- 読込・保存💾 モーダル（無料クラウド選択＋CORS許可ガイド付き） -->
+    <div id="modal-storage" class="modal hidden">
       <div class="modal-card">
         <div class="modal-head">
-          <h3>連携・クラウド・WebRTC</h3>
-          <button class="btn-close" data-close="modal-io">✕</button>
+          <h3>読込・保存 💾</h3>
+          <button class="btn-close" data-close="modal-storage">✕</button>
         </div>
         <div class="modal-body">
           <section class="io-block">
-            <h4>1. クラウドJSONから読込（Opus等の音声一括取得）</h4>
-            <input id="cloud-url" type="url" placeholder="https://example.com/preset.json" />
+            <h4>STEP 1. 使う無料クラウドを選んでログイン＆CORS設定</h4>
+            <p class="muted">ご自身の無料クラウド領域に音声と設定JSONを保存して連携します。</p>
+            <label>クラウドサービス選択
+              <select id="cloud-provider">
+                <option value="r2">Cloudflare R2（おすすめ・10GB/転送無料）</option>
+                <option value="supabase">Supabase Storage（1GB無料・設定が簡単）</option>
+                <option value="firebase">Firebase Storage（5GB無料・Google連携）</option>
+                <option value="s3">Amazon S3（12ヶ月5GB無料）</option>
+                <option value="custom">その他のCORS対応クラウドURL</option>
+              </select>
+            </label>
+
+            <div id="cloud-guide-box" class="cloud-guide-box">
+              <div class="row-gap" style="justify-content:space-between;">
+                <a id="cloud-login-link" href="https://dash.cloudflare.com/" target="_blank" rel="noopener" class="btn-primary link-btn">管理画面へログイン ↗</a>
+                <a id="cloud-cors-doc" href="https://developers.cloudflare.com/r2/buckets/cors/" target="_blank" rel="noopener" class="btn-secondary link-btn">CORS公式手順 ↗</a>
+              </div>
+              <p id="cloud-guide-text" class="guide-text"></p>
+              <div id="cloud-cors-snippet-wrap" class="cors-snippet-wrap">
+                <div class="row-gap" style="justify-content:space-between;">
+                  <span class="muted">コピペ用 CORS許可 (*) 設定:</span>
+                  <button id="btn-copy-cors" type="button" class="btn-mini">CORS設定をコピー</button>
+                </div>
+                <pre id="cloud-cors-snippet" class="cors-code"></pre>
+              </div>
+            </div>
+          </section>
+
+          <section class="io-block">
+            <h4>STEP 2. 現在の設定を書き出してクラウドへアップロード</h4>
+            <p class="muted">書き出したJSON（とOpus等の音声ファイル）を上の管理画面へアップロードし、公開URLをコピーしてください。</p>
+            <div class="row-gap">
+              <button id="btn-export-json" class="btn-secondary">現在設定JSON書出 ⬇</button>
+            </div>
+          </section>
+
+          <section class="io-block">
+            <h4>STEP 3. クラウドの公開URLから読み込む</h4>
+            <input id="cloud-url" type="url" placeholder="https://pub-xxxx.r2.dev/cuepad-preset.json" />
             <div class="row-gap">
               <button id="btn-load-cloud" class="btn-primary">クラウドから読込</button>
-              <button id="btn-export-json" class="btn-secondary">現在設定JSON書出</button>
             </div>
             <p id="cloud-status" class="muted"></p>
           </section>
+        </div>
+      </div>
+    </div>
 
+    <!-- 通信📡 モーダル（WebRTC 送信側 / 受信側 選択） -->
+    <div id="modal-comm" class="modal hidden">
+      <div class="modal-card">
+        <div class="modal-head">
+          <h3>通信（他端末連携）📡</h3>
+          <button class="btn-close" data-close="modal-comm">✕</button>
+        </div>
+        <div class="modal-body">
           <section class="io-block">
-            <h4>2. タブ名変更（タブの長押し / 右クリックでも変更可）</h4>
-            <div class="row-gap">
-              <input id="edit-tab-name" type="text" placeholder="現在のタブ名" />
-              <button id="btn-rename-tab" class="btn-secondary">変更</button>
-            </div>
-          </section>
-
-          <section class="io-block">
-            <h4>3. 他端末連携（WebRTC 音声送受信）</h4>
-            <p class="muted">サンプラー音＋マイク音を他端末（PCブラウザ等）へ低遅延ステレオ送信します。役割を選択してください。</p>
+            <h4>WebRTC 音声送受信（PC・他端末連携）</h4>
+            <p class="muted">サンプラー音＋マイク音を他端末（PCブラウザ等）へ低遅延ステレオ送信します。この端末の役割を選択してください。</p>
             <div class="grid-2">
               <button id="btn-open-rtc-sender" class="btn-primary">送信側（音を飛ばす）</button>
               <button id="btn-open-rtc-receiver" class="btn-secondary">受信側（音を受取る）</button>
