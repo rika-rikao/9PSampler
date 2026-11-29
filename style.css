@@ -535,6 +535,43 @@ body {
   box-shadow: 0 0 0 2px rgba(0, 229, 255, 0.3);
 }
 
+.cloud-guide-box {
+  background: #101320;
+  border: 1px solid #2f3652;
+  border-radius: 8px;
+  padding: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.link-btn {
+  text-decoration: none;
+  display: inline-block;
+  font-size: 12px;
+}
+.guide-text {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--text);
+}
+.cors-snippet-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.cors-code {
+  margin: 0;
+  background: #090b12;
+  color: var(--ok);
+  border: 1px solid #2b314a;
+  border-radius: 6px;
+  padding: 6px;
+  font-size: 11px;
+  overflow-x: auto;
+  user-select: text;
+}
+
 .fx-order-flow {
   display: flex;
   flex-wrap: wrap;
