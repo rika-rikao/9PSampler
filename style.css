@@ -33,12 +33,20 @@ body {
   gap: 12px;
 }
 
+#app-scale-outer {
+  width: 100%;
+  max-width: 820px;
+  height: 100dvh;
+  margin: 0 auto;
+  overflow: hidden;
+}
+
 #app {
   display: flex;
   flex-direction: column;
-  height: 100dvh;
-  max-width: 820px;
-  margin: 0 auto;
+  width: 100%;
+  height: 100%;
+  transform-origin: top left;
   padding: 6px;
   gap: 6px;
 }
@@ -47,21 +55,50 @@ body {
   display: flex;
   justify-content: space-between;
   align-items: center;
+  flex-wrap: wrap;
   background: var(--panel);
-  padding: 6px 10px;
+  padding: 6px 8px;
   border-radius: 10px;
+  gap: 6px;
 }
 
-.brand { font-weight: 800; letter-spacing: 0.5px; color: var(--accent); }
-.top-actions { display: flex; gap: 6px; }
+.brand { font-weight: 800; letter-spacing: 0.5px; color: var(--accent); font-size: 14px; }
+
+.scale-ctrl {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  background: #121523;
+  border: 1px solid #323854;
+  border-radius: 8px;
+  padding: 2px 6px;
+}
+.scale-icon { font-size: 11px; }
+.scale-ctrl input[type="range"] {
+  width: 64px;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+.scale-val-btn {
+  background: transparent;
+  border: none;
+  color: var(--accent);
+  font-size: 10px;
+  font-weight: 700;
+  padding: 2px;
+  cursor: pointer;
+  font-variant-numeric: tabular-nums;
+}
+
+.top-actions { display: flex; gap: 5px; }
 
 .btn-chip {
   background: var(--card);
   color: var(--text);
   border: 1px solid #3a4060;
   border-radius: 8px;
-  padding: 6px 10px;
-  font-size: 12px;
+  padding: 5px 8px;
+  font-size: 11px;
   font-weight: 600;
   cursor: pointer;
 }
