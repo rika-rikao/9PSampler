@@ -1,0 +1,169 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <meta name="theme-color" content="#1a1d2e" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <title>CuePad PWA Sampler</title>
+  <link rel="manifest" href="./manifest.json" />
+  <link rel="icon" href="./icon.svg" type="image/svg+xml" />
+  <link rel="stylesheet" href="./style.css" />
+</head>
+<body>
+  <div id="app">
+    <!-- ヘッダー -->
+    <header class="topbar">
+      <div class="brand">CuePad</div>
+      <div class="top-actions">
+        <button id="btn-pip" class="btn-chip" title="フロート再生モード">PiP</button>
+        <button id="btn-mic" class="btn-chip" title="マイク入力">Mic OFF</button>
+        <button id="btn-io" class="btn-chip">連携 / 保存</button>
+      </div>
+    </header>
+
+    <!-- 受信専用モード用バー（URLに ?mode=receiver がある時や受信開始時に表示） -->
+    <section id="receiver-banner" class="receiver-banner hidden">
+      <span>受信モード待機中</span>
+      <span id="receiver-status">未接続</span>
+    </section>
+
+    <!-- 5タブ -->
+    <nav id="tab-bar" class="tab-bar"></nav>
+
+    <!-- マスター＆マイクコントロール -->
+    <section class="mixer-strip">
+      <div class="strip-item">
+        <span>Master</span>
+        <input id="master-vol" type="range" min="0" max="1.5" step="0.01" value="1" />
+      </div>
+      <div class="strip-item">
+        <span>Mic</span>
+        <input id="mic-vol" type="range" min="0" max="2" step="0.01" value="1" />
+        <label class="tiny-check"><input id="mic-monitor" type="checkbox" />自音戻し</label>
+      </div>
+      <button id="btn-stop-all" class="btn-danger-sm">全停止</button>
+    </section>
+
+    <!-- 3x3 パッドグリッド（マルチタッチフェーダー付き） -->
+    <main id="pad-grid" class="pad-grid"></main>
+  </div>
+
+  <!-- パッド詳細設定モーダル -->
+  <div id="modal-pad" class="modal hidden">
+    <div class="modal-card">
+      <div class="modal-head">
+        <h3>パッド設定</h3>
+        <button class="btn-close" data-close="modal-pad">✕</button>
+      </div>
+      <div class="modal-body">
+        <label>パッド名
+          <input id="edit-name" type="text" placeholder="SE / BGM名" />
+        </label>
+
+        <div class="file-row">
+          <label class="btn-primary file-btn">
+            ローカル音声読込
+            <input id="edit-file" type="file" accept="audio/*" hidden />
+          </label>
+          <span id="edit-file-info" class="muted">未設定</span>
+        </div>
+
+        <!-- 波形＆スクロール送り（シーク / A-B点確認） -->
+        <div class="wave-wrap">
+          <canvas id="wave-canvas" width="600" height="120"></canvas>
+          <div class="wave-hint">波形を左右にドラッグでスクロール送り（開始位置調整）</div>
+        </div>
+
+        <div class="grid-2">
+          <label>再生モード
+            <select id="edit-mode">
+              <option value="oneshot">単発再生</option>
+              <option value="loop">A-Bループ再生</option>
+            </select>
+          </label>
+          <label>開始位置 (秒)
+            <input id="edit-start" type="number" min="0" step="0.05" value="0" />
+          </label>
+        </div>
+
+        <div class="grid-2">
+          <label>Loop A点 (秒)
+            <input id="edit-loop-a" type="number" min="0" step="0.05" value="0" />
+          </label>
+          <label>Loop B点 (秒)
+            <input id="edit-loop-b" type="number" min="0" step="0.05" value="0" />
+          </label>
+        </div>
+
+        <div class="grid-2">
+          <label>フェードイン (秒)
+            <input id="edit-fade-in" type="number" min="0" step="0.1" value="0" />
+          </label>
+          <label>フェードアウト (秒)
+            <input id="edit-fade-out" type="number" min="0" step="0.1" value="0.2" />
+          </label>
+        </div>
+
+        <div class="modal-actions">
+          <button id="btn-test-play" class="btn-secondary">試聴 / 停止</button>
+          <button id="btn-clear-pad" class="btn-danger-sm">音声削除</button>
+          <button id="btn-save-pad" class="btn-primary">保存</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- 連携 / クラウド / WebRTC モーダル -->
+  <div id="modal-io" class="modal hidden">
+    <div class="modal-card">
+      <div class="modal-head">
+        <h3>連携・クラウド・WebRTC</h3>
+        <button class="btn-close" data-close="modal-io">✕</button>
+      </div>
+      <div class="modal-body">
+        <section class="io-block">
+          <h4>1. クラウドJSONから読込（Opus等の音声一括取得）</h4>
+          <input id="cloud-url" type="url" placeholder="https://example.com/preset.json" />
+          <div class="row-gap">
+            <button id="btn-load-cloud" class="btn-primary">クラウドから読込</button>
+            <button id="btn-export-json" class="btn-secondary">現在設定JSON書出</button>
+          </div>
+          <p id="cloud-status" class="muted"></p>
+        </section>
+
+        <section class="io-block">
+          <h4>2. タブ名変更</h4>
+          <div class="row-gap">
+            <input id="edit-tab-name" type="text" placeholder="現在のタブ名" />
+            <button id="btn-rename-tab" class="btn-secondary">変更</button>
+          </div>
+        </section>
+
+        <section class="io-block">
+          <h4>3. WebRTC 音声送信 / 受信（PC・他端末連携）</h4>
+          <p class="muted">同じURLを開いたPCブラウザ等へ、サンプラー音＋マイク音を低遅延ステレオ送信します。</p>
+          <div class="row-gap">
+            <button id="btn-rtc-create-offer" class="btn-primary">① 送信Offer作成</button>
+            <button id="btn-rtc-accept-offer" class="btn-secondary">受信側: Offer読込→Answer作成</button>
+          </div>
+          <textarea id="rtc-sdp-box" rows="4" placeholder="ここにOffer / Answerのテキストを貼り付け＆コピー"></textarea>
+          <div class="row-gap">
+            <button id="btn-rtc-apply-answer" class="btn-primary">② 送信側: Answer適用（接続）</button>
+            <button id="btn-rtc-copy" class="btn-secondary">テキストコピー</button>
+          </div>
+          <p id="rtc-status" class="muted">状態: 未接続</p>
+        </section>
+      </div>
+    </div>
+  </div>
+
+  <!-- PiP用 非表示Canvas & Video -->
+  <canvas id="pip-canvas" width="320" height="180" class="hidden"></canvas>
+  <video id="pip-video" playsinline muted class="hidden"></video>
+  <!-- WebRTC受信音声再生用 -->
+  <audio id="rtc-remote-audio" autoplay playsinline></audio>
+
+  <script type="module" src="./app.js"></script>
+</body>
+</html>
