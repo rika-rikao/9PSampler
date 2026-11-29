@@ -54,7 +54,7 @@ async function dbDel(store, key) {
   });
 }
 
-// ===== 2. アプリ状態管理 (5タブ × 9パッド + マイクFX + パッド個別FX) =====
+// ===== 2. アプリ状態管理 =====
 const TAB_COUNT = 5;
 const PAD_COUNT = 9;
 const DEFAULT_FX_ORDER = ['eq', 'comp', 'dist', 'crusher', 'pitch', 'space'];
@@ -151,6 +151,10 @@ function createDefaultState() {
     masterVol: 1.0,
     micVol: 1.0,
     micMonitor: false,
+    commVol: 1.0,
+    commMuted: false,
+    commSolo: false,
+    lastRtcRole: null,
     cloudProvider: 'r2',
     cloudUrl: '',
     micFx: createDefaultFx(),
@@ -188,14 +192,17 @@ const playlistState = {
   history: []
 };
 
-// ===== 3. Web Audio & ダイナミック順序変更可能FXエンジン =====
+// ===== 3. Web Audio & FXエンジン =====
 let audioCtx = null;
 let workletLoaded = false;
 let samplerBus = null;
+let samplerMasterGain = null;
 let localMonitorGain = null;
 let broadcastBus = null;
 let pipStreamDest = null;
 let rtcStreamDest = null;
+let rtcRemoteSource = null;
+let rtcRemoteGain = null;
 
 let micStream = null;
 let micSource = null;
@@ -470,15 +477,29 @@ function applyFxParamsToChain(chain, fx) {
   chain.reverbWet.gain.setTargetAtTime(rMix, now, 0.02);
 }
 
+function applyCommGains() {
+  if (!audioCtx) return;
+  const now = audioCtx.currentTime;
+  const effectiveComm = state.commMuted ? 0 : state.commVol;
+  if (broadcastBus) broadcastBus.gain.setTargetAtTime(effectiveComm, now, 0.015);
+  if (rtcRemoteGain) rtcRemoteGain.gain.setTargetAtTime(effectiveComm, now, 0.015);
+  // ソロ（自パッド無視）ON時はサンプラーパスを一時的に無音化
+  if (samplerBus) samplerBus.gain.setTargetAtTime(state.commSolo ? 0 : 1, now, 0.015);
+}
+
 async function ensureAudio() {
   if (!audioCtx) {
     const AudioCtx = window.AudioContext || window.webkitAudioContext;
     audioCtx = new AudioCtx({ latencyHint: 'interactive' });
 
     samplerBus = audioCtx.createGain();
-    samplerBus.gain.value = state.masterVol;
+    samplerMasterGain = audioCtx.createGain();
+    samplerMasterGain.gain.value = state.masterVol;
+
     localMonitorGain = audioCtx.createGain();
     broadcastBus = audioCtx.createGain();
+    rtcRemoteGain = audioCtx.createGain();
+
     pipStreamDest = audioCtx.createMediaStreamDestination();
     rtcStreamDest = audioCtx.createMediaStreamDestination();
 
@@ -494,12 +515,16 @@ async function ensureAudio() {
       }
     }
 
-    samplerBus.connect(localMonitorGain);
-    samplerBus.connect(broadcastBus);
+    samplerBus.connect(samplerMasterGain);
+    samplerMasterGain.connect(localMonitorGain);
+    samplerMasterGain.connect(broadcastBus);
+
+    rtcRemoteGain.connect(localMonitorGain);
     localMonitorGain.connect(audioCtx.destination);
     broadcastBus.connect(rtcStreamDest);
 
     micFxChain = createFxChain(audioCtx, state.micFx);
+    applyCommGains();
   }
   if (audioCtx.state === 'suspended') {
     await audioCtx.resume();
@@ -543,7 +568,6 @@ async function loadAudioFileToPad(pad, file) {
   }
 }
 
-// パッド再生・停止（1shotでもA-B区間を共用）
 async function togglePad(pad, forceStartAt = null, forceOneShotForPlaylist = false) {
   await ensureAudio();
   if (activeVoices.has(pad.id) && forceStartAt === null && !forceOneShotForPlaylist) {
@@ -871,7 +895,7 @@ async function togglePiP() {
     try {
       const shellEl = document.getElementById('app-shell');
       const placeholder = document.getElementById('pip-placeholder');
-      const newPipWin = await window.documentPictureInPicture.requestWindow({ width: 440, height: 580 });
+      const newPipWin = await window.documentPictureInPicture.requestWindow({ width: 460, height: 600 });
 
       [...document.styleSheets].forEach((ss) => {
         try {
@@ -928,7 +952,7 @@ async function togglePiP() {
     ctx.font = '15px sans-serif';
     ctx.fillText(`Tab: ${state.tabs[state.activeTab].name}`, 18, 70);
     ctx.fillText(`Playing: ${activeVoices.size} pads | Mic: ${micEnabled ? 'ON' : 'OFF'}`, 18, 98);
-    ctx.fillText(`Playlist: ${playlistState.active ? 'ON' : 'OFF'}`, 18, 126);
+    ctx.fillText(`Comm: ${currentRtcRole || 'OFF'} (${pc ? pc.connectionState : 'none'})`, 18, 126);
     ctx.fillStyle = activeVoices.size > 0 ? '#ff3d71' : '#3a4060';
     ctx.fillRect(18, 144, 284, 14);
     if (isPipActive) pipRaf = requestAnimationFrame(drawPip);
@@ -980,14 +1004,71 @@ document.getElementById('btn-pip-restore').onclick = () => {
   if (docPipWin) docPipWin.close();
 };
 
-// ===== 7. WebRTC (送信側 / 受信側 分離モーダル対応) =====
+// ===== 7. WebRTC (送受信ステータスUI / 切断・再接続 / 前回接続再現) =====
 let pc = null;
+let currentRtcRole = null; // 'sender' | 'receiver' | null
 
-function setRtcStatusAll(text) {
+function updateCommVisuals(connState = 'closed') {
+  const banner = $('comm-banner');
+  const badge = $('comm-badge');
+  const detail = $('receiver-status');
+  const rackTitle = $('comm-rack-title');
+  const connBtn = $('btn-comm-conn');
+  const commChip = $('btn-comm');
+
+  const isConnected = connState === 'connected';
+  const isActive = isConnected || connState === 'connecting' || connState === 'new';
+
+  banner.classList.remove('sending', 'receiving', 'idle');
+  rackTitle.classList.remove('sending', 'receiving');
+  connBtn.classList.remove('on', 'disconnect');
+
+  if (isConnected && currentRtcRole === 'sender') {
+    banner.classList.add('sending');
+    badge.textContent = '📡 送信中 (ON AIR)';
+    detail.textContent = '他端末へ音声を送信しています';
+    rackTitle.textContent = 'SEND';
+    rackTitle.classList.add('sending');
+    connBtn.textContent = '切断';
+    connBtn.classList.add('disconnect');
+    commChip.classList.add('on');
+  } else if (isConnected && currentRtcRole === 'receiver') {
+    banner.classList.add('receiving');
+    badge.textContent = '📥 受信中 (RECEIVING)';
+    detail.textContent = '相手から音声を受信しています';
+    rackTitle.textContent = 'RCV';
+    rackTitle.classList.add('receiving');
+    connBtn.textContent = '切断';
+    connBtn.classList.add('disconnect');
+    commChip.classList.add('on');
+  } else if (pc && isActive) {
+    banner.classList.add(currentRtcRole === 'sender' ? 'sending' : 'receiving');
+    badge.textContent = currentRtcRole === 'sender' ? '📡 送信準備中...' : '📥 受信待機中...';
+    detail.textContent = `状態: ${connState}`;
+    rackTitle.textContent = currentRtcRole === 'sender' ? 'SEND' : 'RCV';
+    connBtn.textContent = '切断';
+    connBtn.classList.add('disconnect');
+    commChip.classList.remove('on');
+  } else {
+    banner.classList.add('idle');
+    badge.textContent = '通信: 未接続';
+    detail.textContent = state.lastRtcRole
+      ? `前回: ${state.lastRtcRole === 'sender' ? '送信側' : '受信側'}（再接続可）`
+      : '待機中';
+    rackTitle.textContent = 'COMM';
+    connBtn.textContent = state.lastRtcRole ? '再接続' : '接続';
+    commChip.classList.remove('on');
+  }
+
+  $('btn-comm-mute').classList.toggle('on', state.commMuted);
+  $('btn-comm-solo').classList.toggle('on', state.commSolo);
+}
+
+function setRtcStatusAll(text, connStateOverride = null) {
   $('rtc-status').textContent = `状態: ${text}`;
   $('rtc-sender-status').textContent = `状態: ${text}`;
   $('rtc-receiver-status').textContent = `状態: ${text}`;
-  $('receiver-status').textContent = text;
+  updateCommVisuals(connStateOverride || (pc ? pc.connectionState : 'closed'));
 }
 
 function boostOpusSdp(sdp) {
@@ -1002,16 +1083,48 @@ function boostOpusSdp(sdp) {
   );
 }
 
-function createPeer() {
-  if (pc) pc.close();
+function disconnectRtc() {
+  if (rtcRemoteSource) {
+    try { rtcRemoteSource.disconnect(); } catch {}
+    rtcRemoteSource = null;
+  }
+  const remoteAudio = document.getElementById('rtc-remote-audio');
+  remoteAudio.srcObject = null;
+  if (pc) {
+    try { pc.close(); } catch {}
+    pc = null;
+  }
+  setRtcStatusAll('切断されました', 'closed');
+}
+
+function createPeer(role) {
+  disconnectRtc();
+  currentRtcRole = role;
+  state.lastRtcRole = role;
+  saveMeta();
+
   pc = new RTCPeerConnection({
     iceServers: [{ urls: 'stun:stun.l.google.com:19302' }]
   });
-  pc.onconnectionstatechange = () => setRtcStatusAll(pc.connectionState);
-  pc.ontrack = (ev) => {
+  pc.onconnectionstatechange = () => {
+    setRtcStatusAll(pc.connectionState, pc.connectionState);
+  };
+  pc.ontrack = async (ev) => {
+    await ensureAudio();
+    const remoteStream = ev.streams[0];
+    // Chrome対策: mutedの隠しaudioでストリームを動かしつつWeb Audioへ通して縦フェーダー/M/S制御
     const remoteAudio = document.getElementById('rtc-remote-audio');
-    remoteAudio.srcObject = ev.streams[0];
-    $('receiver-banner').classList.remove('hidden');
+    remoteAudio.srcObject = remoteStream;
+    remoteAudio.muted = true;
+    remoteAudio.play().catch(() => {});
+
+    if (rtcRemoteSource) {
+      try { rtcRemoteSource.disconnect(); } catch {}
+    }
+    rtcRemoteSource = audioCtx.createMediaStreamSource(remoteStream);
+    rtcRemoteSource.connect(rtcRemoteGain);
+    applyCommGains();
+    updateCommVisuals(pc.connectionState);
   };
   return pc;
 }
@@ -1032,7 +1145,7 @@ async function gatherIceComplete(peer) {
 
 async function rtcCreateOffer() {
   await ensureAudio();
-  const peer = createPeer();
+  const peer = createPeer('sender');
   rtcStreamDest.stream.getAudioTracks().forEach((t) => peer.addTrack(t, rtcStreamDest.stream));
 
   const offer = await peer.createOffer();
@@ -1041,13 +1154,14 @@ async function rtcCreateOffer() {
   await gatherIceComplete(peer);
 
   $('rtc-sender-offer-box').value = JSON.stringify(peer.localDescription);
-  setRtcStatusAll('Offer生成済み（受信側へ渡してください）');
+  setRtcStatusAll('Offer生成済み（受信側へ渡してください）', 'connecting');
 }
 
 async function rtcAcceptOffer() {
   const txt = $('rtc-receiver-offer-box').value.trim();
   if (!txt) return uiAlert('送信側のOfferテキストを貼り付けてください');
-  const peer = createPeer();
+  await ensureAudio();
+  const peer = createPeer('receiver');
   await peer.setRemoteDescription(JSON.parse(txt));
   const answer = await peer.createAnswer();
   answer.sdp = boostOpusSdp(answer.sdp);
@@ -1055,17 +1169,353 @@ async function rtcAcceptOffer() {
   await gatherIceComplete(peer);
 
   $('rtc-receiver-answer-box').value = JSON.stringify(peer.localDescription);
-  setRtcStatusAll('Answer生成済み（送信側へ返してください）');
+  setRtcStatusAll('Answer生成済み（送信側へ返してください）', 'connecting');
 }
 
 async function rtcApplyAnswer() {
   const txt = $('rtc-sender-answer-box').value.trim();
   if (!txt || !pc) return uiAlert('先にOfferを作成し、受信側のAnswerを貼り付けてください');
   await pc.setRemoteDescription(JSON.parse(txt));
-  setRtcStatusAll('接続試行中...');
+  setRtcStatusAll('接続試行中...', 'connecting');
 }
 
-// ===== 8. UI 描画 & 再生中マーク同期 & マルチタッチ縦フェーダー =====
+// 以前の接続を再現（送信側ならOfferを自動生成＆コピーして送信モーダル表示）
+async function replayLastRtcConnection() {
+  if (!state.lastRtcRole) {
+    $('modal-comm').classList.remove('hidden');
+    return;
+  }
+  $('modal-comm').classList.add('hidden');
+  if (state.lastRtcRole === 'sender') {
+    $('modal-rtc-sender').classList.remove('hidden');
+    await rtcCreateOffer();
+    try {
+      await uiWin().navigator.clipboard.writeText($('rtc-sender-offer-box').value);
+      setRtcStatusAll('前回設定(送信側)を再現しOfferをコピーしました', 'connecting');
+    } catch {}
+  } else {
+    $('modal-rtc-receiver').classList.remove('hidden');
+    setRtcStatusAll('前回設定(受信側)を開きました。Offerを貼ってください', 'closed');
+  }
+}
+
+// ===== 8. 高速音声エンコード (Ogg Opus / ADTS AAC) & Store ZIP パッケージ =====
+const OGG_CRC_TABLE = (() => {
+  const t = new Uint32Array(256);
+  for (let i = 0; i < 256; i++) {
+    let r = i << 24;
+    for (let j = 0; j < 8; j++) r = (r & 0x80000000) ? ((r << 1) ^ 0x04c11db7) : (r << 1);
+    t[i] = r >>> 0;
+  }
+  return t;
+})();
+
+function oggCrc32(bytes) {
+  let crc = 0;
+  for (let i = 0; i < bytes.length; i++) {
+    crc = ((crc << 8) ^ OGG_CRC_TABLE[((crc >>> 24) ^ bytes[i]) & 0xff]) >>> 0;
+  }
+  return crc >>> 0;
+}
+
+function buildOggPage(packets, serial, seq, granulePos, headerType) {
+  const segVals = [];
+  let payloadLen = 0;
+  for (const pkt of packets) {
+    let rem = pkt.length;
+    while (rem >= 255) {
+      segVals.push(255);
+      rem -= 255;
+    }
+    segVals.push(rem);
+    payloadLen += pkt.length;
+  }
+  const headerLen = 27 + segVals.length;
+  const page = new Uint8Array(headerLen + payloadLen);
+  const view = new DataView(page.buffer);
+
+  page.set([0x4f, 0x67, 0x67, 0x53], 0); // 'OggS'
+  page[4] = 0; // version
+  page[5] = headerType;
+  view.setUint32(6, granulePos & 0xffffffff, true);
+  view.setUint32(10, Math.floor(granulePos / 0x100000000), true);
+  view.setUint32(14, serial, true);
+  view.setUint32(18, seq, true);
+  view.setUint32(22, 0, true);
+  page[26] = segVals.length;
+  for (let i = 0; i < segVals.length; i++) page[27 + i] = segVals[i];
+
+  let off = headerLen;
+  for (const pkt of packets) {
+    page.set(pkt, off);
+    off += pkt.length;
+  }
+  view.setUint32(22, oggCrc32(page), true);
+  return page;
+}
+
+function muxOggOpus(chunks, channels) {
+  const serial = Math.floor(Math.random() * 0x7fffffff);
+  const pages = [];
+  let seq = 0;
+
+  const opusHead = new Uint8Array(19);
+  const hv = new DataView(opusHead.buffer);
+  opusHead.set([0x4f, 0x70, 0x75, 0x73, 0x48, 0x65, 0x61, 0x64], 0); // 'OpusHead'
+  opusHead[8] = 1;
+  opusHead[9] = channels;
+  hv.setUint16(10, 312, true);
+  hv.setUint32(12, 48000, true);
+  hv.setInt16(16, 0, true);
+  opusHead[18] = 0;
+  pages.push(buildOggPage([opusHead], serial, seq++, 0, 0x02));
+
+  const vendor = new TextEncoder().encode('CuePad');
+  const opusTags = new Uint8Array(8 + 4 + vendor.length + 4);
+  const tv = new DataView(opusTags.buffer);
+  opusTags.set([0x4f, 0x70, 0x75, 0x73, 0x54, 0x61, 0x67, 0x73], 0); // 'OpusTags'
+  tv.setUint32(8, vendor.length, true);
+  opusTags.set(vendor, 12);
+  tv.setUint32(12 + vendor.length, 0, true);
+  pages.push(buildOggPage([opusTags], serial, seq++, 0, 0x00));
+
+  let granule = 0;
+  for (let i = 0; i < chunks.length; i++) {
+    const c = chunks[i];
+    granule += Math.max(960, Math.round(((c.duration || 20000) / 1e6) * 48000));
+    const flags = i === chunks.length - 1 ? 0x04 : 0x00;
+    pages.push(buildOggPage([c.data], serial, seq++, granule, flags));
+  }
+
+  const total = pages.reduce((a, b) => a + b.length, 0);
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const p of pages) {
+    out.set(p, offset);
+    offset += p.length;
+  }
+  return out;
+}
+
+function muxAdtsAac(chunks, channels) {
+  const freqIdx = 3; // 48000Hz
+  const profile = 1; // AAC-LC
+  let total = 0;
+  for (const c of chunks) total += 7 + c.data.length;
+
+  const out = new Uint8Array(total);
+  let off = 0;
+  for (const c of chunks) {
+    const fl = 7 + c.data.length;
+    out[off + 0] = 0xff;
+    out[off + 1] = 0xf1;
+    out[off + 2] = ((profile & 0x03) << 6) | ((freqIdx & 0x0f) << 2) | ((channels & 0x04) >> 2);
+    out[off + 3] = ((channels & 0x03) << 6) | ((fl & 0x1800) >> 11);
+    out[off + 4] = (fl & 0x07f8) >> 3;
+    out[off + 5] = ((fl & 0x0007) << 5) | 0x1f;
+    out[off + 6] = 0xfc;
+    out.set(c.data, off + 7);
+    off += fl;
+  }
+  return out;
+}
+
+async function encodeAudioBuffer(audioBuf, codecType, channels) {
+  const targetRate = 48000;
+  const bitrate = channels === 2 ? 80000 : 40000;
+
+  // 48kHz & 指定チャンネル数へ高速リサンプリング
+  const frameLen = Math.max(1, Math.ceil(audioBuf.duration * targetRate));
+  const offCtx = new OfflineAudioContext(channels, frameLen, targetRate);
+  const src = offCtx.createBufferSource();
+  src.buffer = audioBuf;
+  src.connect(offCtx.destination);
+  src.start(0);
+  const rendered = await offCtx.startRendering();
+
+  if (typeof AudioEncoder !== 'undefined') {
+    const codecStr = codecType === 'aac' ? 'mp4a.40.2' : 'opus';
+    const support = await AudioEncoder.isConfigSupported({
+      codec: codecStr,
+      sampleRate: targetRate,
+      numberOfChannels: channels,
+      bitrate
+    }).catch(() => ({ supported: false }));
+
+    if (support.supported) {
+      const encodedChunks = [];
+      let encErr = null;
+      const encoder = new AudioEncoder({
+        output: (chunk) => {
+          const buf = new Uint8Array(chunk.byteLength);
+          chunk.copyTo(buf);
+          encodedChunks.push({ data: buf, duration: chunk.duration });
+        },
+        error: (e) => { encErr = e; }
+      });
+
+      encoder.configure({
+        codec: codecStr,
+        sampleRate: targetRate,
+        numberOfChannels: channels,
+        bitrate
+      });
+
+      const blockFrames = 4800; // 100ms単位で投入
+      const totalSamples = rendered.length;
+      for (let pos = 0; pos < totalSamples; pos += blockFrames) {
+        const count = Math.min(blockFrames, totalSamples - pos);
+        const planar = new Float32Array(count * channels);
+        for (let ch = 0; ch < channels; ch++) {
+          const chData = rendered.getChannelData(ch);
+          planar.set(chData.subarray(pos, pos + count), ch * count);
+        }
+        const ad = new AudioData({
+          format: 'f32-planar',
+          sampleRate: targetRate,
+          numberOfFrames: count,
+          numberOfChannels: channels,
+          timestamp: Math.round((pos / targetRate) * 1e6),
+          data: planar
+        });
+        encoder.encode(ad);
+        ad.close();
+      }
+
+      await encoder.flush();
+      encoder.close();
+      if (encErr) throw encErr;
+
+      if (codecType === 'aac') {
+        return { ext: 'aac', data: muxAdtsAac(encodedChunks, channels) };
+      }
+      return { ext: 'opus', data: muxOggOpus(encodedChunks, channels) };
+    }
+  }
+  return null;
+}
+
+// Store ZIP 生成 / 読込 (外部ライブラリ不要)
+const ZIP_CRC_TABLE = (() => {
+  const t = new Uint32Array(256);
+  for (let i = 0; i < 256; i++) {
+    let c = i;
+    for (let k = 0; k < 8; k++) c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1);
+    t[i] = c >>> 0;
+  }
+  return t;
+})();
+
+function zipCrc32(bytes) {
+  let c = 0xffffffff;
+  for (let i = 0; i < bytes.length; i++) {
+    c = ZIP_CRC_TABLE[(c ^ bytes[i]) & 0xff] ^ (c >>> 8);
+  }
+  return (c ^ 0xffffffff) >>> 0;
+}
+
+function buildZip(entries) {
+  const enc = new TextEncoder();
+  const localParts = [];
+  const centralParts = [];
+  let offset = 0;
+
+  for (const ent of entries) {
+    const nameBytes = enc.encode(ent.name);
+    const data = ent.data;
+    const crc = zipCrc32(data);
+
+    const lh = new Uint8Array(30 + nameBytes.length);
+    const lv = new DataView(lh.buffer);
+    lv.setUint32(0, 0x04034b50, true);
+    lv.setUint16(4, 20, true);
+    lv.setUint16(6, 0x0800, true); // UTF-8
+    lv.setUint16(8, 0, true); // Store
+    lv.setUint32(14, crc, true);
+    lv.setUint32(18, data.length, true);
+    lv.setUint32(22, data.length, true);
+    lv.setUint16(26, nameBytes.length, true);
+    lh.set(nameBytes, 30);
+
+    localParts.push(lh, data);
+
+    const ch = new Uint8Array(46 + nameBytes.length);
+    const cv = new DataView(ch.buffer);
+    cv.setUint32(0, 0x02014b50, true);
+    cv.setUint16(4, 20, true);
+    cv.setUint16(6, 20, true);
+    cv.setUint16(8, 0x0800, true);
+    cv.setUint16(10, 0, true);
+    cv.setUint32(16, crc, true);
+    cv.setUint32(20, data.length, true);
+    cv.setUint32(24, data.length, true);
+    cv.setUint16(28, nameBytes.length, true);
+    cv.setUint32(42, offset, true);
+    ch.set(nameBytes, 46);
+    centralParts.push(ch);
+
+    offset += lh.length + data.length;
+  }
+
+  const centralSize = centralParts.reduce((a, b) => a + b.length, 0);
+  const eocd = new Uint8Array(22);
+  const ev = new DataView(eocd.buffer);
+  ev.setUint32(0, 0x06054b50, true);
+  ev.setUint16(8, entries.length, true);
+  ev.setUint16(10, entries.length, true);
+  ev.setUint32(12, centralSize, true);
+  ev.setUint32(16, offset, true);
+
+  const totalSize = offset + centralSize + 22;
+  const out = new Uint8Array(totalSize);
+  let p = 0;
+  for (const part of localParts) { out.set(part, p); p += part.length; }
+  for (const part of centralParts) { out.set(part, p); p += part.length; }
+  out.set(eocd, p);
+  return out;
+}
+
+function readZip(arrayBuffer) {
+  const bytes = new Uint8Array(arrayBuffer);
+  const view = new DataView(arrayBuffer);
+  const dec = new TextDecoder();
+
+  let eocdOff = -1;
+  for (let i = bytes.length - 22; i >= Math.max(0, bytes.length - 65557); i--) {
+    if (view.getUint32(i, true) === 0x06054b50) {
+      eocdOff = i;
+      break;
+    }
+  }
+  if (eocdOff < 0) throw new Error('ZIP形式を認識できません');
+
+  const count = view.getUint16(eocdOff + 10, true);
+  let cdOff = view.getUint32(eocdOff + 16, true);
+  const files = new Map();
+
+  for (let i = 0; i < count; i++) {
+    if (view.getUint32(cdOff, true) !== 0x02014b50) break;
+    const method = view.getUint16(cdOff + 10, true);
+    const compSize = view.getUint32(cdOff + 20, true);
+    const nameLen = view.getUint16(cdOff + 28, true);
+    const extraLen = view.getUint16(cdOff + 30, true);
+    const commentLen = view.getUint16(cdOff + 32, true);
+    const localOff = view.getUint32(cdOff + 42, true);
+
+    const name = dec.decode(bytes.subarray(cdOff + 46, cdOff + 46 + nameLen));
+    const lhNameLen = view.getUint16(localOff + 26, true);
+    const lhExtraLen = view.getUint16(localOff + 28, true);
+    const dataStart = localOff + 30 + lhNameLen + lhExtraLen;
+
+    if (method === 0) {
+      files.set(name, bytes.slice(dataStart, dataStart + compSize));
+    }
+    cdOff += 46 + nameLen + extraLen + commentLen;
+  }
+  return files;
+}
+
+// ===== 9. UI 描画 & 再生中マーク同期 & マルチタッチ縦フェーダー =====
 function saveMeta() {
   dbSet('meta', 'appState', state);
 }
@@ -1380,7 +1830,7 @@ function progressLoop() {
   requestAnimationFrame(progressLoop);
 }
 
-// ===== 9. パッド詳細編集モーダル & 波形ズーム & ボックス連動カーソル =====
+// ===== 10. パッド詳細編集モーダル & 波形ズーム & ボックス連動カーソル =====
 let editingPad = null;
 let editingBuffer = null;
 let waveZoom = 1;
@@ -1491,7 +1941,7 @@ function drawWaveform() {
   ctx.fillRect(xS, 0, 3, h);
 }
 
-// ===== 10. FXモーダル =====
+// ===== 11. FXモーダル =====
 let currentFxTarget = 'mic';
 
 function getTargetFxObj() {
@@ -1654,7 +2104,7 @@ function bindFxEvents() {
   };
 }
 
-// ===== 11. クラウドガイド更新・読込・保存💾 =====
+// ===== 12. 読込・保存💾 (ローカルJSON/ZIP読込 & Opus/AAC変換クラウドZIP書出 & クラウド読込) =====
 function updateCloudProviderUI() {
   const key = state.cloudProvider || 'r2';
   const info = CLOUD_PROVIDERS[key] || CLOUD_PROVIDERS.r2;
@@ -1671,6 +2121,47 @@ function updateCloudProviderUI() {
   } else {
     wrap.classList.add('hidden');
   }
+}
+
+async function applyImportedPreset(json, audioMap = null, baseUrl = null, statusEl = null) {
+  if (!json || !json.tabs) throw new Error('不正なプリセット形式です');
+  stopAllPads();
+
+  for (let t = 0; t < Math.min(TAB_COUNT, json.tabs.length); t++) {
+    state.tabs[t].name = json.tabs[t].name || state.tabs[t].name;
+    const pads = json.tabs[t].pads || [];
+    for (let p = 0; p < Math.min(PAD_COUNT, pads.length); p++) {
+      const src = pads[p];
+      const dst = state.tabs[t].pads[p];
+      Object.assign(dst, src, { id: dst.id });
+      dst.fx = normalizeFx(dst.fx);
+
+      if (audioMap && src.audioUrl) {
+        const keyName = src.audioUrl.replace(/^\.\//, '');
+        const audioData = audioMap.get(keyName) || audioMap.get(src.audioUrl);
+        if (audioData) {
+          await dbSet('audio', dst.id, audioData.buffer.slice(audioData.byteOffset, audioData.byteOffset + audioData.byteLength));
+          bufferCache.delete(dst.id);
+          dst.hasAudio = true;
+          dst.fileName = keyName.split('/').pop();
+        }
+      } else if (baseUrl && src.audioUrl) {
+        if (statusEl) statusEl.textContent = `音声取得中: ${dst.name}...`;
+        const resolvedUrl = new URL(src.audioUrl, baseUrl).href;
+        const audioRes = await fetch(resolvedUrl);
+        if (!audioRes.ok) throw new Error(`音声取得失敗 (${resolvedUrl})`);
+        const arrBuf = await audioRes.arrayBuffer();
+        await dbSet('audio', dst.id, arrBuf);
+        bufferCache.delete(dst.id);
+        dst.hasAudio = true;
+        dst.fileName = resolvedUrl.split('/').pop();
+      }
+    }
+  }
+  saveMeta();
+  renderTabs();
+  renderGrid();
+  updatePlaylistUI();
 }
 
 function bindStorageEvents() {
@@ -1690,6 +2181,87 @@ function bindStorageEvents() {
     saveMeta();
   };
 
+  // ローカルJSON / ZIP 読込
+  $('btn-import-local').onchange = async (e) => {
+    const file = e.target.files[0];
+    const status = $('local-io-status');
+    if (!file) return;
+    try {
+      status.textContent = '読み込み中...';
+      if (file.name.toLowerCase().endsWith('.zip')) {
+        const files = readZip(await file.arrayBuffer());
+        const presetBytes = files.get('cuepad-preset.json');
+        if (!presetBytes) throw new Error('ZIP内に cuepad-preset.json が見つかりません');
+        const json = JSON.parse(new TextDecoder().decode(presetBytes));
+        await applyImportedPreset(json, files, null, status);
+        status.textContent = 'ローカルZIP（設定＋全音声）を復元しました！';
+      } else {
+        const json = JSON.parse(await file.text());
+        await applyImportedPreset(json, null, null, status);
+        status.textContent = 'ローカルJSONを読み込みました！';
+      }
+    } catch (err) {
+      status.textContent = `読込エラー: ${err.message}`;
+    } finally {
+      e.target.value = '';
+    }
+  };
+
+  // 全タブの音声をOpus / AAC（80kbpsステレオ / 40kbpsモノラル）変換してクラウド用ZIP書出
+  $('btn-export-cloud-zip').onclick = async () => {
+    const codec = $('cloud-export-codec').value; // 'opus' | 'aac'
+    const channels = parseInt($('cloud-export-ch').value, 10); // 2 | 1
+    const status = $('cloud-export-status');
+
+    try {
+      await ensureAudio();
+      const exportState = JSON.parse(JSON.stringify(state));
+      const zipEntries = [];
+
+      for (let t = 0; t < exportState.tabs.length; t++) {
+        for (let p = 0; p < exportState.tabs[t].pads.length; p++) {
+          const pad = exportState.tabs[t].pads[p];
+          if (!pad.hasAudio) continue;
+
+          status.textContent = `変換中 (${codec.toUpperCase()} ${channels === 2 ? '80k St' : '40k Mono'}): ${pad.name}...`;
+          const buf = await getDecodedBuffer(pad.id);
+          if (!buf) continue;
+
+          const encoded = await encodeAudioBuffer(buf, codec, channels);
+          if (encoded) {
+            const relPath = `audio/${pad.id}.${encoded.ext}`;
+            pad.audioUrl = `./${relPath}`;
+            zipEntries.push({ name: relPath, data: encoded.data });
+          } else {
+            // AudioEncoder非対応環境時のフォールバック（元データ保存）
+            const raw = await dbGet('audio', pad.id);
+            if (raw) {
+              const origExt = (pad.fileName && pad.fileName.includes('.')) ? pad.fileName.split('.').pop() : 'dat';
+              const relPath = `audio/${pad.id}.${origExt}`;
+              pad.audioUrl = `./${relPath}`;
+              zipEntries.push({ name: relPath, data: new Uint8Array(raw) });
+            }
+          }
+        }
+      }
+
+      const jsonBytes = new TextEncoder().encode(JSON.stringify(exportState, null, 2));
+      zipEntries.unshift({ name: 'cuepad-preset.json', data: jsonBytes });
+
+      status.textContent = 'ZIPパッケージ生成中...';
+      const zipData = buildZip(zipEntries);
+      const blob = new Blob([zipData], { type: 'application/zip' });
+      const a = uiDoc().createElement('a');
+      a.href = URL.createObjectURL(blob);
+      a.download = `cuepad-cloud-${codec}-${channels === 2 ? '80k' : '40k'}.zip`;
+      a.click();
+
+      status.textContent = `完了！(${zipEntries.length - 1}個の音声を変換して書き出しました)`;
+    } catch (err) {
+      status.textContent = `変換エラー: ${err.message}`;
+    }
+  };
+
   $('btn-load-cloud').onclick = async () => {
     const url = $('cloud-url').value.trim();
     const status = $('cloud-status');
@@ -1703,33 +2275,7 @@ function bindStorageEvents() {
       const res = await fetch(url);
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const json = await res.json();
-      if (!json.tabs) throw new Error('不正なプリセット形式です');
-
-      for (let t = 0; t < Math.min(TAB_COUNT, json.tabs.length); t++) {
-        state.tabs[t].name = json.tabs[t].name || state.tabs[t].name;
-        const pads = json.tabs[t].pads || [];
-        for (let p = 0; p < Math.min(PAD_COUNT, pads.length); p++) {
-          const src = pads[p];
-          const dst = state.tabs[t].pads[p];
-          Object.assign(dst, src, { id: dst.id });
-          dst.fx = normalizeFx(dst.fx);
-
-          if (src.audioUrl) {
-            status.textContent = `音声取得中: ${dst.name}...`;
-            const audioRes = await fetch(src.audioUrl);
-            if (!audioRes.ok) throw new Error(`音声取得失敗 (${src.audioUrl})`);
-            const arrBuf = await audioRes.arrayBuffer();
-            await dbSet('audio', dst.id, arrBuf);
-            bufferCache.delete(dst.id);
-            dst.hasAudio = true;
-            dst.fileName = src.audioUrl.split('/').pop();
-          }
-        }
-      }
-      saveMeta();
-      renderTabs();
-      renderGrid();
-      updatePlaylistUI();
+      await applyImportedPreset(json, null, url, status);
       status.textContent = 'クラウド読込完了！';
     } catch (e) {
       status.textContent = `エラー: ${e.message}（CORS許可やURLを確認してください）`;
@@ -1745,7 +2291,7 @@ function bindStorageEvents() {
   };
 }
 
-// ===== 12. 初期化 & イベント結線 =====
+// ===== 13. 初期化 & イベント結線 =====
 function escapeHtml(s) {
   return String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 }
@@ -1770,6 +2316,7 @@ async function init() {
   syncFxUiFromState();
   bindFxEvents();
   bindStorageEvents();
+  updateCommVisuals('closed');
   progressLoop();
 
   $('btn-mic').onclick = toggleMic;
@@ -1812,6 +2359,46 @@ async function init() {
     () => saveMeta()
   );
 
+  // COMM 縦フェーダー & ミュート / ソロ(自パッド無視) / 切断・再接続
+  const commLabel = $('comm-vol-label');
+  commLabel.textContent = `${Math.round(state.commVol * 100)}%`;
+  bindRackFader(
+    $('fader-comm'),
+    1.5,
+    state.commVol,
+    (val) => {
+      state.commVol = val;
+      commLabel.textContent = `${Math.round(val * 100)}%`;
+      applyCommGains();
+    },
+    () => saveMeta()
+  );
+
+  $('btn-comm-mute').onclick = async () => {
+    await ensureAudio();
+    state.commMuted = !state.commMuted;
+    applyCommGains();
+    updateCommVisuals(pc ? pc.connectionState : 'closed');
+    saveMeta();
+  };
+
+  $('btn-comm-solo').onclick = async () => {
+    await ensureAudio();
+    state.commSolo = !state.commSolo;
+    applyCommGains();
+    updateCommVisuals(pc ? pc.connectionState : 'closed');
+    saveMeta();
+  };
+
+  $('btn-comm-conn').onclick = async () => {
+    const isAlive = pc && ['connected', 'connecting', 'new'].includes(pc.connectionState);
+    if (isAlive) {
+      disconnectRtc();
+    } else {
+      await replayLastRtcConnection();
+    }
+  };
+
   const masterLabel = $('master-vol-label');
   masterLabel.textContent = `${Math.round(state.masterVol * 100)}%`;
   bindRackFader(
@@ -1821,8 +2408,8 @@ async function init() {
     (val) => {
       state.masterVol = val;
       masterLabel.textContent = `${Math.round(val * 100)}%`;
-      if (samplerBus && audioCtx) {
-        samplerBus.gain.setTargetAtTime(val, audioCtx.currentTime, 0.015);
+      if (samplerMasterGain && audioCtx) {
+        samplerMasterGain.gain.setTargetAtTime(val, audioCtx.currentTime, 0.015);
       }
     },
     () => saveMeta()
@@ -1976,7 +2563,6 @@ async function init() {
     drawWaveform();
   };
 
-  // ヘッダーの「読込・保存💾」「通信📡」モーダル開く
   $('btn-storage').onclick = () => {
     $('cloud-url').value = state.cloudUrl || '';
     updateCloudProviderUI();
@@ -1990,7 +2576,6 @@ async function init() {
     btn.onclick = () => $(btn.dataset.close).classList.add('hidden');
   });
 
-  // WebRTC モーダル切り替え＆実行ボタン
   $('btn-open-rtc-sender').onclick = () => {
     $('modal-comm').classList.add('hidden');
     $('modal-rtc-sender').classList.remove('hidden');
@@ -1999,6 +2584,7 @@ async function init() {
     $('modal-comm').classList.add('hidden');
     $('modal-rtc-receiver').classList.remove('hidden');
   };
+  $('btn-rtc-replay').onclick = replayLastRtcConnection;
 
   $('btn-rtc-create-offer').onclick = rtcCreateOffer;
   $('btn-rtc-accept-offer').onclick = rtcAcceptOffer;
