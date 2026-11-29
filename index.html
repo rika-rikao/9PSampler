@@ -132,7 +132,6 @@
             <button id="btn-pad-fx" class="btn-secondary">このパッドのFX設定 ⚙️</button>
           </div>
 
-          <!-- 波形＆拡大縮小＆スクロール送り -->
           <div class="wave-wrap">
             <div class="wave-toolbar">
               <span class="muted">ズーム: <strong id="wave-zoom-label">1.0x</strong></span>
@@ -186,7 +185,7 @@
       </div>
     </div>
 
-    <!-- エフェクターモーダル（マイク用 / 各パッド用 共用） -->
+    <!-- エフェクターモーダル -->
     <div id="modal-fx" class="modal hidden">
       <div class="modal-card">
         <div class="modal-head">
@@ -334,22 +333,31 @@
       </div>
     </div>
 
-    <!-- 通信📡 モーダル（WebRTC 送信側 / 受信側 / 前回接続再現） -->
+    <!-- 通信📡 モーダル（合言葉方式） -->
     <div id="modal-comm" class="modal hidden">
       <div class="modal-card">
         <div class="modal-head">
-          <h3>通信（他端末連携）📡</h3>
+          <h3>通信（合言葉で自動接続）📡</h3>
           <button class="btn-close" data-close="modal-comm">✕</button>
         </div>
         <div class="modal-body">
           <section class="io-block">
-            <h4>WebRTC 音声送受信（PC・他端末連携）</h4>
-            <p class="muted">サンプラー音＋マイク音を他端末（PCブラウザ等）へ低遅延ステレオ送信します。この端末の役割を選択してください。</p>
+            <h4>STEP 1. 相手と同じ合言葉（ルームID）を入力</h4>
+            <p class="muted">送信側と受信側で同じ合言葉を入れてボタンを押すだけで自動接続します（他の人と被らない文字列にしてください）。</p>
+            <div class="row-gap">
+              <input id="rtc-room-input" type="text" style="flex:1;" placeholder="例: cuepad-8492" />
+              <button id="btn-rtc-gen-room" type="button" class="btn-secondary">自動生成</button>
+            </div>
+          </section>
+
+          <section class="io-block">
+            <h4>STEP 2. この端末の役割を選んで接続開始</h4>
             <div class="grid-2">
               <button id="btn-open-rtc-sender" class="btn-primary">送信側（音を飛ばす）</button>
               <button id="btn-open-rtc-receiver" class="btn-secondary">受信側（音を受取る）</button>
             </div>
-            <button id="btn-rtc-replay" class="btn-secondary">前回の接続を再現（再接続）</button>
+            <button id="btn-rtc-replay" class="btn-secondary">前回の接続を再現（ワンタップ再接続）</button>
+            <button id="btn-rtc-disconnect-modal" class="btn-danger-sm">通信を切断する</button>
             <p id="rtc-status" class="muted">状態: 未接続</p>
           </section>
         </div>
@@ -360,27 +368,19 @@
     <div id="modal-rtc-sender" class="modal hidden">
       <div class="modal-card">
         <div class="modal-head">
-          <h3>送信側：音を飛ばす手順</h3>
+          <h3>送信側：合言葉で音声送信 📡</h3>
           <button class="btn-close" data-close="modal-rtc-sender">✕</button>
         </div>
         <div class="modal-body">
           <section class="io-block">
-            <h4>STEP 1. 接続用Offerを作成して相手に送る</h4>
-            <p class="muted">ボタンを押して生成されたテキストをコピーし、受信側の端末に送ってください。</p>
+            <h4>送信待機・自動接続中</h4>
+            <p class="muted">受信側も同じ合言葉で「受信側」を押すと、数秒で自動的に接続が完了します。</p>
+            <div>合言葉: <strong id="rtc-sender-room-label" style="color:var(--accent);"></strong></div>
             <div class="row-gap">
-              <button id="btn-rtc-create-offer" class="btn-primary">Offerを作成</button>
-              <button id="btn-rtc-copy-offer" class="btn-secondary">Offerをコピー</button>
+              <button id="btn-rtc-copy-room-s" type="button" class="btn-secondary">合言葉をコピー</button>
+              <button id="btn-rtc-retry-s" type="button" class="btn-primary">接続やり直し</button>
             </div>
-            <textarea id="rtc-sender-offer-box" rows="3" readonly placeholder="ここにOfferテキストが生成されます"></textarea>
           </section>
-
-          <section class="io-block">
-            <h4>STEP 2. 受信側のAnswerを貼り付けて接続</h4>
-            <p class="muted">受信側から返ってきたAnswerテキストを貼り付け、「接続する」を押してください。</p>
-            <textarea id="rtc-sender-answer-box" rows="3" placeholder="受信側のAnswerテキストをここに貼り付け"></textarea>
-            <button id="btn-rtc-apply-answer" class="btn-primary">Answerを適用して接続する</button>
-          </section>
-
           <p id="rtc-sender-status" class="muted">状態: 未接続</p>
         </div>
       </div>
@@ -390,24 +390,19 @@
     <div id="modal-rtc-receiver" class="modal hidden">
       <div class="modal-card">
         <div class="modal-head">
-          <h3>受信側：音を受取る手順</h3>
+          <h3>受信側：合言葉で音声受信 📥</h3>
           <button class="btn-close" data-close="modal-rtc-receiver">✕</button>
         </div>
         <div class="modal-body">
           <section class="io-block">
-            <h4>STEP 1. 送信側のOfferを貼り付けてAnswerを作成</h4>
-            <p class="muted">送信側から届いたOfferテキストを下に貼り付け、「Offer読込→Answer作成」を押してください。</p>
-            <textarea id="rtc-receiver-offer-box" rows="3" placeholder="送信側のOfferテキストをここに貼り付け"></textarea>
-            <button id="btn-rtc-accept-offer" class="btn-primary">Offer読込 → Answer作成</button>
+            <h4>受信待機・自動接続中</h4>
+            <p class="muted">送信側も同じ合言葉で「送信側」を押すと、数秒で自動的に音声受信が始まります。</p>
+            <div>合言葉: <strong id="rtc-receiver-room-label" style="color:var(--ok);"></strong></div>
+            <div class="row-gap">
+              <button id="btn-rtc-copy-room-r" type="button" class="btn-secondary">合言葉をコピー</button>
+              <button id="btn-rtc-retry-r" type="button" class="btn-primary">接続やり直し</button>
+            </div>
           </section>
-
-          <section class="io-block">
-            <h4>STEP 2. 生成されたAnswerを送信側へ返す</h4>
-            <p class="muted">下のテキストをコピーして送信側端末へ送り、相手が適用すると音声受信が始まります。</p>
-            <textarea id="rtc-receiver-answer-box" rows="3" readonly placeholder="ここにAnswerテキストが生成されます"></textarea>
-            <button id="btn-rtc-copy-answer" class="btn-secondary">Answerをコピー</button>
-          </section>
-
           <p id="rtc-receiver-status" class="muted">状態: 未接続</p>
         </div>
       </div>
