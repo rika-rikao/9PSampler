@@ -4,10 +4,13 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
   <meta name="theme-color" content="#1a1d2e" />
+  <meta name="mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
   <title>CuePad PWA Sampler</title>
   <link rel="manifest" href="./manifest.json" />
-  <link rel="icon" href="./icon.svg" type="image/svg+xml" />
+  <link rel="icon" href="./icon-192.png" type="image/png" />
+  <link rel="apple-touch-icon" href="./icon-192.png" />
   <link rel="stylesheet" href="./style.css" />
 </head>
 <body>
@@ -18,90 +21,97 @@
 
   <!-- PiPミニ画面へ丸ごと移動するコンテナ（アプリ本体＋各モーダル） -->
   <div id="app-shell">
-    <div id="app">
-      <!-- ヘッダー -->
-      <header class="topbar">
-        <div class="brand">CuePad</div>
-        <div class="top-actions">
-          <button id="btn-pip" class="btn-chip" title="ミニ画面 / フロート再生">PiP</button>
-          <button id="btn-storage" class="btn-chip" title="クラウド読込・保存">読込・保存💾</button>
-          <button id="btn-comm" class="btn-chip" title="他端末と音声通信">通信📡</button>
-        </div>
-      </header>
-
-      <!-- 通信ステータスバー（送信中 / 受信中を分かりやすく表示） -->
-      <section id="comm-banner" class="comm-banner idle">
-        <span id="comm-badge" class="comm-badge">通信: 未接続</span>
-        <span id="receiver-status" class="comm-detail">待機中</span>
-      </section>
-
-      <!-- 5タブ -->
-      <nav id="tab-bar" class="tab-bar"></nav>
-
-      <!-- 連続 / シャッフル再生バー -->
-      <section class="playlist-strip">
-        <button id="btn-pl-prev" class="btn-pl" title="前へ">⏮</button>
-        <button id="btn-pl-toggle" class="btn-pl btn-pl-main">▶ 連続再生</button>
-        <button id="btn-pl-next" class="btn-pl" title="次へ">⏭</button>
-        <span id="pl-target-info" class="pl-target-info empty">対象: 未指定(OFF)</span>
-        <select id="pl-mode" class="pl-select" title="再生モード">
-          <option value="seq">連続(1周)</option>
-          <option value="seq-loop">連続ループ</option>
-          <option value="shuffle">シャッフル</option>
-          <option value="shuffle-loop">シャッフルループ</option>
-        </select>
-      </section>
-
-      <!-- メイン作業領域（左：3x3パッド群、右：常設Mic & COMM & Master縦トラック） -->
-      <main class="workspace">
-        <div id="pad-grid" class="pad-grid"></div>
-
-        <aside class="master-rack">
-          <!-- 1. Mic (Input) 縦トラック -->
-          <div class="rack-channel">
-            <div class="rack-title">MIC</div>
-            <button id="btn-mic" class="btn-rack-toggle" title="マイク入力ON/OFF">OFF</button>
-            <div class="rack-fx-pair">
-              <button id="btn-mic-fx-toggle" class="btn-rack-fx" title="マイクFX ON/OFF">FX</button>
-              <button id="btn-mic-fx-edit" class="btn-rack-fx-edit" title="マイクFX設定">FX⚙️</button>
-            </div>
-            <div id="fader-mic" class="rack-fader" title="マイク音量">
-              <div class="pad-fader-fill" style="height:50%"></div>
-              <div class="pad-fader-thumb" style="bottom:50%"></div>
-            </div>
-            <label class="rack-check" title="自分のスピーカー/イヤホンに声を返す">
-              <input id="mic-monitor" type="checkbox" />
-              <span>自音戻し</span>
-            </label>
+    <div id="app-scale-outer">
+      <div id="app">
+        <!-- ヘッダー -->
+        <header class="topbar">
+          <div class="brand">CuePad</div>
+          <div class="scale-ctrl" title="画面拡大率">
+            <span class="scale-icon">🔍</span>
+            <input id="ui-scale" type="range" min="0.6" max="1.5" step="0.05" value="1" />
+            <button id="btn-ui-scale-reset" type="button" class="scale-val-btn" title="100%に戻す">100%</button>
           </div>
-
-          <!-- 2. COMM (送信・受信) 縦トラック -->
-          <div class="rack-channel">
-            <div id="comm-rack-title" class="rack-title">COMM</div>
-            <button id="btn-comm-conn" class="btn-rack-toggle" title="切断 / 以前の接続を再接続">再接続</button>
-            <div class="rack-ms-pair">
-              <button id="btn-comm-mute" class="btn-rack-mute" title="通信音ミュート">M</button>
-              <button id="btn-comm-solo" class="btn-rack-solo" title="ソロ(自パッド無視)">S</button>
-            </div>
-            <div id="fader-comm" class="rack-fader" title="送信/受信トラック音量">
-              <div class="pad-fader-fill" style="height:66%"></div>
-              <div class="pad-fader-thumb" style="bottom:66%"></div>
-            </div>
-            <div id="comm-vol-label" class="rack-val">100%</div>
+          <div class="top-actions">
+            <button id="btn-pip" class="btn-chip" title="ミニ画面 / フロート再生">PiP</button>
+            <button id="btn-storage" class="btn-chip" title="クラウド読込・保存">読込・保存💾</button>
+            <button id="btn-comm" class="btn-chip" title="他端末と音声通信">通信📡</button>
           </div>
+        </header>
 
-          <!-- 3. Master 縦トラック -->
-          <div class="rack-channel">
-            <div class="rack-title">MASTER</div>
-            <button id="btn-stop-all" class="btn-rack-stop" title="全パッド停止">全停止</button>
-            <div id="fader-master" class="rack-fader" title="マスター音量">
-              <div class="pad-fader-fill" style="height:66%"></div>
-              <div class="pad-fader-thumb" style="bottom:66%"></div>
+        <!-- 通信ステータスバー（送信中 / 受信中を分かりやすく表示） -->
+        <section id="comm-banner" class="comm-banner idle">
+          <span id="comm-badge" class="comm-badge">通信: 未接続</span>
+          <span id="receiver-status" class="comm-detail">待機中</span>
+        </section>
+
+        <!-- 5タブ -->
+        <nav id="tab-bar" class="tab-bar"></nav>
+
+        <!-- 連続 / シャッフル再生バー -->
+        <section class="playlist-strip">
+          <button id="btn-pl-prev" class="btn-pl" title="前へ">⏮</button>
+          <button id="btn-pl-toggle" class="btn-pl btn-pl-main">▶ 連続再生</button>
+          <button id="btn-pl-next" class="btn-pl" title="次へ">⏭</button>
+          <span id="pl-target-info" class="pl-target-info empty">対象: 未指定(OFF)</span>
+          <select id="pl-mode" class="pl-select" title="再生モード">
+            <option value="seq">連続(1周)</option>
+            <option value="seq-loop">連続ループ</option>
+            <option value="shuffle">シャッフル</option>
+            <option value="shuffle-loop">シャッフルループ</option>
+          </select>
+        </section>
+
+        <!-- メイン作業領域（左：3x3パッド群、右：常設Mic & COMM & Master縦トラック） -->
+        <main class="workspace">
+          <div id="pad-grid" class="pad-grid"></div>
+
+          <aside class="master-rack">
+            <!-- 1. Mic (Input) 縦トラック -->
+            <div class="rack-channel">
+              <div class="rack-title">MIC</div>
+              <button id="btn-mic" class="btn-rack-toggle" title="マイク入力ON/OFF">OFF</button>
+              <div class="rack-fx-pair">
+                <button id="btn-mic-fx-toggle" class="btn-rack-fx" title="マイクFX ON/OFF">FX</button>
+                <button id="btn-mic-fx-edit" class="btn-rack-fx-edit" title="マイクFX設定">FX⚙️</button>
+              </div>
+              <div id="fader-mic" class="rack-fader" title="マイク音量">
+                <div class="pad-fader-fill" style="height:50%"></div>
+                <div class="pad-fader-thumb" style="bottom:50%"></div>
+              </div>
+              <label class="rack-check" title="自分のスピーカー/イヤホンに声を返す">
+                <input id="mic-monitor" type="checkbox" />
+                <span>自音戻し</span>
+              </label>
             </div>
-            <div id="master-vol-label" class="rack-val">100%</div>
-          </div>
-        </aside>
-      </main>
+
+            <!-- 2. COMM (送信・受信) 縦トラック -->
+            <div class="rack-channel">
+              <div id="comm-rack-title" class="rack-title">COMM</div>
+              <button id="btn-comm-conn" class="btn-rack-toggle" title="切断 / 以前の接続を再接続">再接続</button>
+              <div class="rack-ms-pair">
+                <button id="btn-comm-mute" class="btn-rack-mute" title="通信音ミュート">M</button>
+                <button id="btn-comm-solo" class="btn-rack-solo" title="ソロ(自パッド無視)">S</button>
+              </div>
+              <div id="fader-comm" class="rack-fader" title="送信/受信トラック音量">
+                <div class="pad-fader-fill" style="height:66%"></div>
+                <div class="pad-fader-thumb" style="bottom:66%"></div>
+              </div>
+              <div id="comm-vol-label" class="rack-val">100%</div>
+            </div>
+
+            <!-- 3. Master 縦トラック -->
+            <div class="rack-channel">
+              <div class="rack-title">MASTER</div>
+              <button id="btn-stop-all" class="btn-rack-stop" title="全パッド停止">全停止</button>
+              <div id="fader-master" class="rack-fader" title="マスター音量">
+                <div class="pad-fader-fill" style="height:66%"></div>
+                <div class="pad-fader-thumb" style="bottom:66%"></div>
+              </div>
+              <div id="master-vol-label" class="rack-val">100%</div>
+            </div>
+          </aside>
+        </main>
+      </div>
     </div>
 
     <!-- パッド詳細設定モーダル -->
