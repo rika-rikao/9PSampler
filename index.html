@@ -21,9 +21,7 @@
     <header class="topbar">
       <div class="brand">CuePad</div>
       <div class="top-actions">
-        <button id="btn-fx" class="btn-chip" title="簡易エフェクター">FX</button>
         <button id="btn-pip" class="btn-chip" title="ミニ画面 / フロート再生">PiP</button>
-        <button id="btn-mic" class="btn-chip" title="マイク入力">Mic OFF</button>
         <button id="btn-io" class="btn-chip">連携 / 保存</button>
       </div>
     </header>
@@ -37,25 +35,12 @@
     <!-- 5タブ -->
     <nav id="tab-bar" class="tab-bar"></nav>
 
-    <!-- マスター＆マイクコントロール -->
-    <section class="mixer-strip">
-      <div class="strip-item">
-        <span>Master</span>
-        <input id="master-vol" type="range" min="0" max="1.5" step="0.01" value="1" />
-      </div>
-      <div class="strip-item">
-        <span>Mic</span>
-        <input id="mic-vol" type="range" min="0" max="2" step="0.01" value="1" />
-        <label class="tiny-check"><input id="mic-monitor" type="checkbox" />自音戻し</label>
-      </div>
-      <button id="btn-stop-all" class="btn-danger-sm">全停止</button>
-    </section>
-
     <!-- 連続 / シャッフル再生バー -->
     <section class="playlist-strip">
       <button id="btn-pl-prev" class="btn-pl" title="前へ">⏮</button>
       <button id="btn-pl-toggle" class="btn-pl btn-pl-main">▶ 連続再生</button>
       <button id="btn-pl-next" class="btn-pl" title="次へ">⏭</button>
+      <span id="pl-target-info" class="pl-target-info empty">対象: 未指定(OFF)</span>
       <select id="pl-mode" class="pl-select" title="再生モード">
         <option value="seq">連続(1周)</option>
         <option value="seq-loop">連続ループ</option>
@@ -64,8 +49,38 @@
       </select>
     </section>
 
-    <!-- 3x3 パッドグリッド（マルチタッチフェーダー付き） -->
-    <main id="pad-grid" class="pad-grid"></main>
+    <!-- メイン作業領域（左：3x3パッド群、右：常設Mic & Master縦トラック） -->
+    <main class="workspace">
+      <div id="pad-grid" class="pad-grid"></div>
+
+      <aside class="master-rack">
+        <!-- Mic (Input) 縦トラック -->
+        <div class="rack-channel">
+          <div class="rack-title">MIC</div>
+          <button id="btn-mic" class="btn-rack-toggle" title="マイク入力ON/OFF">OFF</button>
+          <button id="btn-mic-fx" class="btn-rack-fx" title="マイク用FX設定">FX</button>
+          <div id="fader-mic" class="rack-fader" title="マイク音量">
+            <div class="pad-fader-fill" style="height:50%"></div>
+            <div class="pad-fader-thumb" style="bottom:50%"></div>
+          </div>
+          <label class="rack-check" title="自分のスピーカー/イヤホンに声を返す">
+            <input id="mic-monitor" type="checkbox" />
+            <span>自音戻し</span>
+          </label>
+        </div>
+
+        <!-- Master 縦トラック -->
+        <div class="rack-channel">
+          <div class="rack-title">MASTER</div>
+          <button id="btn-stop-all" class="btn-rack-stop" title="全パッド停止">全停止</button>
+          <div id="fader-master" class="rack-fader" title="マスター音量">
+            <div class="pad-fader-fill" style="height:66%"></div>
+            <div class="pad-fader-thumb" style="bottom:66%"></div>
+          </div>
+          <div id="master-vol-label" class="rack-val">100%</div>
+        </div>
+      </aside>
+    </main>
   </div>
 
   <!-- パッド詳細設定モーダル -->
@@ -88,15 +103,27 @@
           <span id="edit-file-info" class="muted">未設定</span>
         </div>
 
-        <label class="inline-check">
-          <input id="edit-in-playlist" type="checkbox" />
-          連続 / シャッフル再生の対象に指定する
-        </label>
+        <div class="row-gap" style="justify-content:space-between;">
+          <label class="inline-check">
+            <input id="edit-in-playlist" type="checkbox" />
+            連続 / シャッフル再生の対象に指定する
+          </label>
+          <button id="btn-pad-fx" class="btn-secondary">このパッドのFX設定</button>
+        </div>
 
-        <!-- 波形＆スクロール送り（シーク / A-B点確認） -->
+        <!-- 波形＆拡大縮小＆スクロール送り -->
         <div class="wave-wrap">
+          <div class="wave-toolbar">
+            <span class="muted">ズーム: <strong id="wave-zoom-label">1.0x</strong></span>
+            <div class="row-gap">
+              <button id="btn-wave-out" type="button" class="btn-mini">－</button>
+              <button id="btn-wave-reset" type="button" class="btn-mini">1x</button>
+              <button id="btn-wave-in" type="button" class="btn-mini">＋</button>
+            </div>
+          </div>
           <canvas id="wave-canvas" width="600" height="120"></canvas>
-          <div class="wave-hint">波形を左右にドラッグでスクロール送り（カーソル位置調整）</div>
+          <input id="wave-scroll" type="range" min="0" max="0" step="0.005" value="0" class="wave-scroll" />
+          <div class="wave-hint">下の秒数ボックスを選んで波形をドラッグすると、そのボックスに秒数が入ります</div>
         </div>
 
         <div class="grid-2">
@@ -107,16 +134,16 @@
             </select>
           </label>
           <label>カーソル現在位置 (秒)
-            <input id="edit-start" type="number" min="0" step="0.05" value="0" />
+            <input id="edit-start" type="number" min="0" step="0.05" value="0" class="wave-target-box wave-target-active" />
           </label>
         </div>
 
         <div class="grid-2">
           <label>Loop A点 (秒)
-            <input id="edit-loop-a" type="number" min="0" step="0.05" value="0" />
+            <input id="edit-loop-a" type="number" min="0" step="0.05" value="0" class="wave-target-box" />
           </label>
           <label>Loop B点 (秒)
-            <input id="edit-loop-b" type="number" min="0" step="0.05" value="0" />
+            <input id="edit-loop-b" type="number" min="0" step="0.05" value="0" class="wave-target-box" />
           </label>
         </div>
 
@@ -138,25 +165,33 @@
     </div>
   </div>
 
-  <!-- 簡易エフェクターモーダル -->
+  <!-- エフェクターモーダル（マイク用 / 各パッド用 共用） -->
   <div id="modal-fx" class="modal hidden">
     <div class="modal-card">
       <div class="modal-head">
-        <h3>簡易エフェクター (FX)</h3>
+        <h3 id="fx-modal-title">エフェクター (FX)</h3>
         <button class="btn-close" data-close="modal-fx">✕</button>
       </div>
       <div class="modal-body">
         <div class="row-gap" style="justify-content:space-between;">
-          <label class="inline-check"><input id="fx-master-enable" type="checkbox" />エフェクト有効</label>
-          <label class="inline-check"><input id="fx-apply-mic" type="checkbox" />マイクにも掛ける</label>
+          <label class="inline-check"><input id="fx-master-enable" type="checkbox" />このターゲットにFXを有効にする</label>
           <button id="btn-fx-reset" class="btn-secondary">初期値に戻す</button>
         </div>
 
+        <!-- エフェクトのかかる順番 -->
         <section class="io-block">
-          <h4>3バンド EQ (dB)</h4>
-          <div class="fx-row"><span>Low</span><input id="fx-eq-low" type="range" min="-18" max="18" step="0.5" value="0" /><span id="val-eq-low">0</span></div>
-          <div class="fx-row"><span>Mid</span><input id="fx-eq-mid" type="range" min="-18" max="18" step="0.5" value="0" /><span id="val-eq-mid">0</span></div>
-          <div class="fx-row"><span>High</span><input id="fx-eq-high" type="range" min="-18" max="18" step="0.5" value="0" /><span id="val-eq-high">0</span></div>
+          <h4>エフェクトのかかる順番（左 → 右の順で適用）</h4>
+          <div id="fx-order-flow" class="fx-order-flow"></div>
+        </section>
+
+        <section class="io-block">
+          <h4>3バンド EQ (周波数帯 &amp; ゲイン)</h4>
+          <div class="fx-row"><span>Low Freq</span><input id="fx-eq-low-freq" type="range" min="60" max="500" step="10" value="200" /><span id="val-eq-low-freq">200Hz</span></div>
+          <div class="fx-row"><span>Low Gain</span><input id="fx-eq-low" type="range" min="-18" max="18" step="0.5" value="0" /><span id="val-eq-low">0dB</span></div>
+          <div class="fx-row"><span>Mid Freq</span><input id="fx-eq-mid-freq" type="range" min="300" max="4000" step="50" value="1000" /><span id="val-eq-mid-freq">1000Hz</span></div>
+          <div class="fx-row"><span>Mid Gain</span><input id="fx-eq-mid" type="range" min="-18" max="18" step="0.5" value="0" /><span id="val-eq-mid">0dB</span></div>
+          <div class="fx-row"><span>High Freq</span><input id="fx-eq-high-freq" type="range" min="2000" max="12000" step="200" value="4000" /><span id="val-eq-high-freq">4000Hz</span></div>
+          <div class="fx-row"><span>High Gain</span><input id="fx-eq-high" type="range" min="-18" max="18" step="0.5" value="0" /><span id="val-eq-high">0dB</span></div>
         </section>
 
         <section class="io-block">
@@ -166,16 +201,16 @@
         </section>
 
         <section class="io-block">
-          <h4>歪み &amp; ローファイ (Distortion / BitCrusher)</h4>
+          <h4>ディストーション &amp; ビットクラッシャー</h4>
           <div class="fx-row"><span>Distortion</span><input id="fx-dist" type="range" min="0" max="100" step="1" value="0" /><span id="val-dist">0</span></div>
           <div class="fx-row"><span>BitDepth</span><input id="fx-bit-depth" type="range" min="2" max="16" step="1" value="16" /><span id="val-bit-depth">16bit</span></div>
           <div class="fx-row"><span>Downsample</span><input id="fx-bit-rate" type="range" min="1" max="24" step="1" value="1" /><span id="val-bit-rate">1x</span></div>
         </section>
 
         <section class="io-block">
-          <h4>簡易ピッチ &amp; フォルマント補正</h4>
+          <h4>簡易ピッチ &amp; フォルマント (±50)</h4>
           <div class="fx-row"><span>Pitch(半音)</span><input id="fx-pitch" type="range" min="-12" max="12" step="1" value="0" /><span id="val-pitch">0</span></div>
-          <div class="fx-row"><span>Formant</span><input id="fx-formant" type="range" min="-12" max="12" step="1" value="0" /><span id="val-formant">0</span></div>
+          <div class="fx-row"><span>Formant</span><input id="fx-formant" type="range" min="-50" max="50" step="1" value="0" /><span id="val-formant">0</span></div>
         </section>
 
         <section class="io-block">
@@ -284,10 +319,8 @@
     </div>
   </div>
 
-  <!-- PiP用 非表示Canvas & Video -->
   <canvas id="pip-canvas" width="320" height="180" class="hidden"></canvas>
   <video id="pip-video" playsinline muted class="hidden"></video>
-  <!-- WebRTC受信音声再生用 -->
   <audio id="rtc-remote-audio" autoplay playsinline></audio>
 
   <script type="module" src="./app.js"></script>
