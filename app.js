@@ -148,6 +148,7 @@ function normalizeFx(fx) {
 function createDefaultState() {
   return {
     activeTab: 0,
+    uiScale: 1.0,
     masterVol: 1.0,
     micVol: 1.0,
     micMonitor: false,
@@ -192,6 +193,29 @@ const playlistState = {
   currentPadId: null,
   history: []
 };
+
+function applyUiScale(scale) {
+  const s = Math.max(0.6, Math.min(1.5, Number(scale) || 1.0));
+  state.uiScale = s;
+  const appEl = $('app');
+  const outerEl = $('app-scale-outer');
+  if (appEl && outerEl) {
+    appEl.style.transform = `scale(${s})`;
+    if (s <= 1) {
+      appEl.style.width = `${100 / s}%`;
+      appEl.style.height = `${100 / s}%`;
+      outerEl.style.overflow = 'hidden';
+    } else {
+      appEl.style.width = '100%';
+      appEl.style.height = '100%';
+      outerEl.style.overflow = 'auto';
+    }
+  }
+  const slider = $('ui-scale');
+  const label = $('btn-ui-scale-reset');
+  if (slider) slider.value = s;
+  if (label) label.textContent = `${Math.round(s * 100)}%`;
+}
 
 // ===== 3. Web Audio & FXエンジン =====
 let audioCtx = null;
@@ -1014,7 +1038,7 @@ document.getElementById('btn-pip-restore').onclick = () => {
   if (docPipWin) docPipWin.close();
 };
 
-// ===== 7. WebRTC（合言葉方式：外部依存ゼロのMQTT over WSS + BroadcastChannel自動シグナリング） =====
+// ===== 7. WebRTC（合言葉方式） =====
 const MQTT_BROKERS = [
   'wss://broker.emqx.io:8084/mqtt',
   'wss://broker.hivemq.com:8884/mqtt'
@@ -1022,7 +1046,7 @@ const MQTT_BROKERS = [
 const myPeerId = `cp_${Math.random().toString(36).slice(2, 10)}`;
 
 let pc = null;
-let currentRtcRole = null; // 'sender' | 'receiver' | null
+let currentRtcRole = null;
 let currentRoomCode = '';
 let pendingCandidates = [];
 let targetRemotePeerId = null;
@@ -1098,7 +1122,6 @@ async function openSignaling(roomCode, onReady, onMessage) {
   closeSignaling();
   sigTopic = await makeRoomTopic(roomCode);
 
-  // 同一ブラウザ内タブ間なら即応するBroadcastChannelも併用
   if ('BroadcastChannel' in window) {
     sigBc = new BroadcastChannel(sigTopic);
     sigBc.onmessage = (ev) => {
@@ -1158,7 +1181,7 @@ async function openSignaling(roomCode, onReady, onMessage) {
         const body = rxBuf.subarray(pos, totalLen);
         rxBuf = rxBuf.subarray(totalLen);
 
-        if (pktType === 2) { // CONNACK
+        if (pktType === 2) {
           connectedOnce = true;
           const tBytes = mqttEncodeString(sigTopic);
           const subBody = new Uint8Array(2 + tBytes.length + 1);
@@ -1171,7 +1194,7 @@ async function openSignaling(roomCode, onReady, onMessage) {
             if (ws.readyState === WebSocket.OPEN) ws.send(new Uint8Array([0xc0, 0x00]));
           }, 25000);
           onReady();
-        } else if (pktType === 3) { // PUBLISH
+        } else if (pktType === 3) {
           const tLen = (body[0] << 8) | body[1];
           let payOff = 2 + tLen;
           if (((flags >> 1) & 0x03) > 0) payOff += 2;
@@ -1367,7 +1390,6 @@ async function startRoomConnection(role, roomCode) {
   }
 
   await ensureAudio();
-  // ユーザー操作の延長で受信audio要素も事前アンロック（Autoplay制限回避）
   if (role === 'receiver') {
     const ra = document.getElementById('rtc-remote-audio');
     if (ra) {
@@ -2591,6 +2613,7 @@ async function init() {
     });
   }
 
+  applyUiScale(state.uiScale || 1.0);
   renderTabs();
   renderGrid();
   updatePlaylistUI();
@@ -2599,6 +2622,16 @@ async function init() {
   bindStorageEvents();
   updateCommVisuals('closed');
   progressLoop();
+
+  // 画面拡大率スライダー
+  $('ui-scale').oninput = (e) => {
+    applyUiScale(parseFloat(e.target.value));
+  };
+  $('ui-scale').onchange = () => saveMeta();
+  $('btn-ui-scale-reset').onclick = () => {
+    applyUiScale(1.0);
+    saveMeta();
+  };
 
   $('btn-mic').onclick = toggleMic;
   $('btn-pip').onclick = togglePiP;
@@ -2860,7 +2893,6 @@ async function init() {
     btn.onclick = () => $(btn.dataset.close).classList.add('hidden');
   });
 
-  // 合言葉方式の通信イベント
   $('btn-rtc-gen-room').onclick = () => {
     $('rtc-room-input').value = `cue-${Math.floor(1000 + Math.random() * 9000)}`;
   };
