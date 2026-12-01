@@ -34,14 +34,52 @@
           <div class="top-actions">
             <button id="btn-pip" class="btn-chip" title="ミニ画面 / フロート再生">PiP</button>
             <button id="btn-storage" class="btn-chip" title="クラウド読込・保存">読込・保存💾</button>
-            <button id="btn-comm" class="btn-chip" title="他端末と音声通信">通信📡</button>
+            <button id="btn-comm" class="btn-chip" title="他端末と音声・映像通信">通信📡</button>
           </div>
         </header>
 
-        <!-- 通信ステータスバー（送信中 / 受信中を分かりやすく表示） -->
+        <!-- 通信ステータスバー（送信中 / 受信中 / 送受信中を分かりやすく表示） -->
         <section id="comm-banner" class="comm-banner idle">
           <span id="comm-badge" class="comm-badge">通信: 未接続</span>
           <span id="receiver-status" class="comm-detail">待機中</span>
+        </section>
+
+        <!-- ゲスト専用一時ページUI（ゲストURLで開いた時に優先表示） -->
+        <section id="guest-view" class="guest-view hidden">
+          <div class="guest-card">
+            <div class="guest-head">
+              <h3>ゲスト参加ページ</h3>
+              <span id="guest-exp-label" class="muted"></span>
+            </div>
+            <p id="guest-mode-desc" class="muted"></p>
+            <div class="row-gap">
+              <button id="btn-guest-connect" class="btn-primary">接続する</button>
+              <button id="btn-guest-disconnect" class="btn-danger-sm">切断</button>
+              <button id="btn-guest-mic" class="btn-secondary">Mic OFF</button>
+              <button id="btn-guest-show-sampler" class="btn-secondary">サンプラー画面へ</button>
+            </div>
+            <div class="guest-video-opts">
+              <select id="guest-video-src" class="pl-select">
+                <option value="none">映像: なし(音声のみ)</option>
+                <option value="camera">映像: カメラ</option>
+                <option value="screen">映像: 画面共有</option>
+                <option value="both">映像: カメラ+画面合成</option>
+              </select>
+              <button id="btn-guest-apply-video" class="btn-secondary">映像反映</button>
+            </div>
+          </div>
+        </section>
+
+        <!-- 映像モニターステージ（映像送受信時のみ自動表示） -->
+        <section id="video-stage" class="video-stage hidden">
+          <div class="video-stage-bar">
+            <span>映像モニター</span>
+            <div class="row-gap">
+              <button id="btn-flip-cam" type="button" class="btn-mini hidden">カメラ切替</button>
+              <button id="btn-video-expand" type="button" class="btn-mini">拡大/縮小</button>
+            </div>
+          </div>
+          <div id="video-grid" class="video-grid"></div>
         </section>
 
         <!-- 5タブ -->
@@ -84,7 +122,7 @@
               </label>
             </div>
 
-            <!-- 2. COMM (送信・受信) 縦トラック -->
+            <!-- 2. COMM (送信・受信・送受信) 縦トラック -->
             <div class="rack-channel">
               <div id="comm-rack-title" class="rack-title">COMM</div>
               <button id="btn-comm-conn" class="btn-rack-toggle" title="切断 / 以前の接続を再接続">再接続</button>
@@ -343,85 +381,108 @@
       </div>
     </div>
 
-    <!-- 通信📡 モーダル（合言葉方式） -->
+    <!-- 通信📡 モーダル（3モード・ホスト/ゲスト・ゲスト一時URL発行・映像設定） -->
     <div id="modal-comm" class="modal hidden">
       <div class="modal-card">
         <div class="modal-head">
-          <h3>通信（合言葉で自動接続）📡</h3>
+          <h3>通信（音声・映像 3モード連携）📡</h3>
           <button class="btn-close" data-close="modal-comm">✕</button>
         </div>
         <div class="modal-body">
           <section class="io-block">
-            <h4>STEP 1. 相手と同じ合言葉（ルームID）を入力</h4>
-            <p class="muted">送信側と受信側で同じ合言葉を入れてボタンを押すだけで自動接続します（他の人と被らない文字列にしてください）。</p>
+            <h4>STEP 1. 合言葉と立場・通信モードを設定</h4>
             <div class="row-gap">
               <input id="rtc-room-input" type="text" style="flex:1;" placeholder="例: cuepad-8492" />
               <button id="btn-rtc-gen-room" type="button" class="btn-secondary">自動生成</button>
             </div>
+            <div class="grid-2">
+              <label>この端末の立場
+                <select id="rtc-role-select">
+                  <option value="host">ホスト（主催）</option>
+                  <option value="guest">ゲスト（参加）</option>
+                </select>
+              </label>
+              <label>通信モード
+                <select id="rtc-mode-select">
+                  <option value="duplex">送受信（双方向コラボ）</option>
+                  <option value="send">送信のみ（音を飛ばす）</option>
+                  <option value="recv">受信のみ（音を受取る）</option>
+                </select>
+              </label>
+            </div>
           </section>
 
           <section class="io-block">
-            <h4>STEP 2. この端末の役割を選んで接続開始</h4>
+            <h4>STEP 2. 映像設定（480p 1Mbps / H.265優先）</h4>
             <div class="grid-2">
-              <button id="btn-open-rtc-sender" class="btn-primary">送信側（音を飛ばす）</button>
-              <button id="btn-open-rtc-receiver" class="btn-secondary">受信側（音を受取る）</button>
+              <label>送信する映像ソース
+                <select id="rtc-video-source">
+                  <option value="none">なし（音声のみ）</option>
+                  <option value="camera">カメラのみ</option>
+                  <option value="screen">画面共有のみ</option>
+                  <option value="both">カメラ＋画面（ワイプ合成）</option>
+                </select>
+              </label>
+              <label>画質 / 通信量目安
+                <select id="rtc-video-quality">
+                  <option value="480p">標準 480p / 1Mbps (~490MB/時)</option>
+                  <option value="360p">節約 360p / 400kbps (~200MB/時)</option>
+                  <option value="720p">高画質 720p / 2Mbps (~940MB/時)</option>
+                </select>
+              </label>
             </div>
-            <button id="btn-rtc-replay" class="btn-secondary">前回の接続を再現（ワンタップ再接続）</button>
+            <label class="inline-check">
+              <input id="rtc-prefer-h265" type="checkbox" checked />
+              H.265 (HEVC) 優先（非対応端末時はVP9/H.264へ自動切替）
+            </label>
+          </section>
+
+          <!-- ホスト専用：ゲスト一時URL発行 -->
+          <section id="host-invite-block" class="io-block">
+            <h4>ゲスト専用 一時ページURL発行（ホスト用）</h4>
+            <p class="muted">下のURLを相手に送ると、合言葉入力なし・専用画面で参加できます（接続するゲストの役割はホスト設定に合わせて自動決定されます）。</p>
+            <div class="grid-2">
+              <label>有効期限
+                <select id="rtc-invite-ttl">
+                  <option value="3600">1時間</option>
+                  <option value="10800" selected>3時間</option>
+                  <option value="86400">24時間</option>
+                  <option value="0">無期限</option>
+                </select>
+              </label>
+              <label>ゲストの許可モード
+                <select id="rtc-invite-guest-mode">
+                  <option value="auto">自動（ホストに対応）</option>
+                  <option value="duplex">送受信（双方向）</option>
+                  <option value="recv">受信のみ（視聴専用）</option>
+                  <option value="send">送信のみ（素材送り）</option>
+                </select>
+              </label>
+            </div>
+            <div class="row-gap">
+              <button id="btn-rtc-gen-invite" type="button" class="btn-secondary">ゲスト用URLを発行＆コピー</button>
+            </div>
+            <input id="rtc-invite-url-box" type="text" readonly placeholder="ここにゲスト専用URLが生成されます" />
+          </section>
+
+          <section class="io-block">
+            <h4>STEP 3. 接続開始 / 再接続</h4>
+            <div class="grid-2">
+              <button id="btn-rtc-start" class="btn-primary">この設定で接続開始</button>
+              <button id="btn-rtc-replay" class="btn-secondary">前回の接続を再現</button>
+            </div>
             <button id="btn-rtc-disconnect-modal" class="btn-danger-sm">通信を切断する</button>
             <p id="rtc-status" class="muted">状態: 未接続</p>
           </section>
         </div>
       </div>
     </div>
-
-    <!-- WebRTC 送信側モーダル -->
-    <div id="modal-rtc-sender" class="modal hidden">
-      <div class="modal-card">
-        <div class="modal-head">
-          <h3>送信側：合言葉で音声送信 📡</h3>
-          <button class="btn-close" data-close="modal-rtc-sender">✕</button>
-        </div>
-        <div class="modal-body">
-          <section class="io-block">
-            <h4>送信待機・自動接続中</h4>
-            <p class="muted">受信側も同じ合言葉で「受信側」を押すと、数秒で自動的に接続が完了します。</p>
-            <div>合言葉: <strong id="rtc-sender-room-label" style="color:var(--accent);"></strong></div>
-            <div class="row-gap">
-              <button id="btn-rtc-copy-room-s" type="button" class="btn-secondary">合言葉をコピー</button>
-              <button id="btn-rtc-retry-s" type="button" class="btn-primary">接続やり直し</button>
-            </div>
-          </section>
-          <p id="rtc-sender-status" class="muted">状態: 未接続</p>
-        </div>
-      </div>
-    </div>
-
-    <!-- WebRTC 受信側モーダル -->
-    <div id="modal-rtc-receiver" class="modal hidden">
-      <div class="modal-card">
-        <div class="modal-head">
-          <h3>受信側：合言葉で音声受信 📥</h3>
-          <button class="btn-close" data-close="modal-rtc-receiver">✕</button>
-        </div>
-        <div class="modal-body">
-          <section class="io-block">
-            <h4>受信待機・自動接続中</h4>
-            <p class="muted">送信側も同じ合言葉で「送信側」を押すと、数秒で自動的に音声受信が始まります。</p>
-            <div>合言葉: <strong id="rtc-receiver-room-label" style="color:var(--ok);"></strong></div>
-            <div class="row-gap">
-              <button id="btn-rtc-copy-room-r" type="button" class="btn-secondary">合言葉をコピー</button>
-              <button id="btn-rtc-retry-r" type="button" class="btn-primary">接続やり直し</button>
-            </div>
-          </section>
-          <p id="rtc-receiver-status" class="muted">状態: 未接続</p>
-        </div>
-      </div>
-    </div>
   </div>
 
+  <!-- 映像合成用非表示Canvas & PiP用 -->
+  <canvas id="mix-video-canvas" width="854" height="480" class="hidden"></canvas>
   <canvas id="pip-canvas" width="320" height="180" class="hidden"></canvas>
   <video id="pip-video" playsinline muted class="hidden"></video>
-  <audio id="rtc-remote-audio" autoplay playsinline></audio>
 
   <script type="module" src="./app.js"></script>
 </body>
