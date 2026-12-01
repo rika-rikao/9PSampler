@@ -72,6 +72,11 @@ const REVERB_PRESETS = {
   large: { sec: 3.8, decay: 2.0 },
   huge: { sec: 6.0, decay: 1.5 }
 };
+const VIDEO_PROFILES = {
+  '360p': { width: 640, height: 360, bitrate: 400000 },
+  '480p': { width: 854, height: 480, bitrate: 1000000 },
+  '720p': { width: 1280, height: 720, bitrate: 2000000 }
+};
 
 const CLOUD_PROVIDERS = {
   r2: {
@@ -155,8 +160,12 @@ function createDefaultState() {
     commVol: 1.0,
     commMuted: false,
     commSolo: false,
-    lastRtcRole: null,
+    lastRtcRole: null,    // 'host' | 'guest'
+    lastCommMode: 'duplex', // 'send' | 'recv' | 'duplex'
     lastRoomCode: '',
+    lastVideoSource: 'none',
+    lastVideoQuality: '480p',
+    preferH265: true,
     cloudProvider: 'r2',
     cloudUrl: '',
     micFx: createDefaultFx(),
@@ -226,7 +235,6 @@ let localMonitorGain = null;
 let broadcastBus = null;
 let pipStreamDest = null;
 let rtcStreamDest = null;
-let rtcRemoteSource = null;
 let rtcRemoteGain = null;
 
 let micStream = null;
@@ -505,22 +513,6 @@ function applyFxParamsToChain(chain, fx) {
   chain.reverbWet.gain.setTargetAtTime(rMix, now, 0.02);
 }
 
-function applyCommGains() {
-  const effectiveComm = state.commMuted ? 0 : state.commVol;
-  const remoteAudio = document.getElementById('rtc-remote-audio');
-
-  if (isAppleMobile && remoteAudio) {
-    remoteAudio.muted = !!state.commMuted;
-    remoteAudio.volume = Math.max(0, Math.min(1, effectiveComm));
-  }
-
-  if (!audioCtx) return;
-  const now = audioCtx.currentTime;
-  if (broadcastBus) broadcastBus.gain.setTargetAtTime(effectiveComm, now, 0.015);
-  if (rtcRemoteGain) rtcRemoteGain.gain.setTargetAtTime(isAppleMobile ? 0 : effectiveComm, now, 0.015);
-  if (samplerBus) samplerBus.gain.setTargetAtTime(state.commSolo ? 0 : 1, now, 0.015);
-}
-
 async function ensureAudio() {
   if (!audioCtx) {
     const AudioCtx = window.AudioContext || window.webkitAudioContext;
@@ -730,7 +722,7 @@ function stopAllPads() {
   }
 }
 
-// ===== 4. 連続再生（無指定時はオフ） =====
+// ===== 4. 連続再生 =====
 function getPlaylistTargets(tabIdx) {
   const pads = state.tabs[tabIdx]?.pads || [];
   return pads.filter((p) => p.hasAudio && p.inPlaylist);
@@ -857,6 +849,7 @@ function updatePlaylistUI() {
 async function toggleMic() {
   await ensureAudio();
   const btn = $('btn-mic');
+  const guestBtn = $('btn-guest-mic');
   if (!micEnabled) {
     try {
       micStream = await navigator.mediaDevices.getUserMedia({
@@ -882,6 +875,7 @@ async function toggleMic() {
       micEnabled = true;
       btn.textContent = 'ON';
       btn.classList.add('on');
+      if (guestBtn) { guestBtn.textContent = 'Mic ON'; guestBtn.classList.add('on'); }
     } catch (e) {
       uiAlert('マイクの取得に失敗しました: ' + e.message);
     }
@@ -895,6 +889,7 @@ async function toggleMic() {
     micEnabled = false;
     btn.textContent = 'OFF';
     btn.classList.remove('on');
+    if (guestBtn) { guestBtn.textContent = 'Mic OFF'; guestBtn.classList.remove('on'); }
   }
 }
 
@@ -986,7 +981,7 @@ async function togglePiP() {
     ctx.font = '15px sans-serif';
     ctx.fillText(`Tab: ${state.tabs[state.activeTab].name}`, 18, 70);
     ctx.fillText(`Playing: ${activeVoices.size} pads | Mic: ${micEnabled ? 'ON' : 'OFF'}`, 18, 98);
-    ctx.fillText(`Comm: ${currentRtcRole || 'OFF'} (${pc ? pc.connectionState : 'none'})`, 18, 126);
+    ctx.fillText(`Comm: ${currentCommMode || 'OFF'} (${peers.size} peers)`, 18, 126);
     ctx.fillStyle = activeVoices.size > 0 ? '#ff3d71' : '#3a4060';
     ctx.fillRect(18, 144, 284, 14);
     if (isPipActive) pipRaf = requestAnimationFrame(drawPip);
@@ -1038,24 +1033,32 @@ document.getElementById('btn-pip-restore').onclick = () => {
   if (docPipWin) docPipWin.close();
 };
 
-// ===== 7. WebRTC（合言葉方式） =====
+// ===== 7. マルチピアWebRTC（3モード / ホスト＆ゲスト / 一時URL / 映像＆ワイプ合成 / H.265優先） =====
 const MQTT_BROKERS = [
   'wss://broker.emqx.io:8084/mqtt',
   'wss://broker.hivemq.com:8884/mqtt'
 ];
 const myPeerId = `cp_${Math.random().toString(36).slice(2, 10)}`;
 
-let pc = null;
-let currentRtcRole = null;
+const peers = new Map(); // remotePeerId -> { pc, mode, pendingCandidates, remoteStream, audioSrc, videoEl }
+let currentRtcRole = null; // 'host' | 'guest'
+let currentCommMode = null; // 'send' | 'recv' | 'duplex'
 let currentRoomCode = '';
-let pendingCandidates = [];
-let targetRemotePeerId = null;
-let activeOfferTarget = null;
 let sigWs = null;
 let sigBc = null;
 let sigKeepAlive = null;
 let sigHelloTimer = null;
 let sigTopic = '';
+let sigActive = false;
+
+// ローカル映像管理
+let localCamStream = null;
+let localScreenStream = null;
+let localVideoStream = null;
+let camFacingMode = 'user';
+let mixTimer = null;
+let mixCamVideoEl = null;
+let mixScreenVideoEl = null;
 
 function encodeVarInt(n) {
   const out = [];
@@ -1087,16 +1090,17 @@ function mqttPacket(typeByte, body) {
 }
 
 async function makeRoomTopic(roomCode) {
-  const raw = `cuepad-rtc-v1:${roomCode.trim()}`;
+  const raw = `cuepad-rtc-v2:${roomCode.trim()}`;
   if (window.crypto && crypto.subtle) {
     const hash = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(raw));
     const hex = [...new Uint8Array(hash)].map((b) => b.toString(16).padStart(2, '0')).join('');
-    return `cuepad/v1/${hex.slice(0, 24)}`;
+    return `cuepad/v2/${hex.slice(0, 24)}`;
   }
-  return `cuepad/v1/${encodeURIComponent(raw)}`;
+  return `cuepad/v2/${encodeURIComponent(raw)}`;
 }
 
 function closeSignaling() {
+  sigActive = false;
   if (sigKeepAlive) { clearInterval(sigKeepAlive); sigKeepAlive = null; }
   if (sigHelloTimer) { clearInterval(sigHelloTimer); sigHelloTimer = null; }
   if (sigBc) { try { sigBc.close(); } catch {} sigBc = null; }
@@ -1120,6 +1124,7 @@ function sendSignalMsg(payload) {
 
 async function openSignaling(roomCode, onReady, onMessage) {
   closeSignaling();
+  sigActive = true;
   sigTopic = await makeRoomTopic(roomCode);
 
   if ('BroadcastChannel' in window) {
@@ -1136,8 +1141,9 @@ async function openSignaling(roomCode, onReady, onMessage) {
   let connectedOnce = false;
 
   const tryConnect = () => {
+    if (!sigActive) return;
     if (brokerIdx >= MQTT_BROKERS.length) {
-      setRtcStatusAll('シグナリングサーバーに接続できません（ネット環境をご確認ください）', 'failed');
+      setRtcStatusAll('シグナリングサーバーに接続できません', 'failed');
       return;
     }
     const url = MQTT_BROKERS[brokerIdx];
@@ -1219,67 +1225,174 @@ async function openSignaling(roomCode, onReady, onMessage) {
   tryConnect();
 }
 
-function updateCommVisuals(connState = 'closed') {
-  const banner = $('comm-banner');
-  const badge = $('comm-badge');
-  const detail = $('receiver-status');
-  const rackTitle = $('comm-rack-title');
-  const connBtn = $('btn-comm-conn');
-  const commChip = $('btn-comm');
-
-  const isConnected = connState === 'connected';
-  const isActive = isConnected || connState === 'connecting' || connState === 'new';
-
-  banner.classList.remove('sending', 'receiving', 'idle');
-  rackTitle.classList.remove('sending', 'receiving');
-  connBtn.classList.remove('on', 'disconnect');
-
-  if (isConnected && currentRtcRole === 'sender') {
-    banner.classList.add('sending');
-    badge.textContent = '📡 送信中 (ON AIR)';
-    detail.textContent = `合言葉: ${currentRoomCode}`;
-    rackTitle.textContent = 'SEND';
-    rackTitle.classList.add('sending');
-    connBtn.textContent = '切断';
-    connBtn.classList.add('disconnect');
-    commChip.classList.add('on');
-  } else if (isConnected && currentRtcRole === 'receiver') {
-    banner.classList.add('receiving');
-    badge.textContent = '📥 受信中 (RECEIVING)';
-    detail.textContent = `合言葉: ${currentRoomCode}`;
-    rackTitle.textContent = 'RCV';
-    rackTitle.classList.add('receiving');
-    connBtn.textContent = '切断';
-    connBtn.classList.add('disconnect');
-    commChip.classList.add('on');
-  } else if ((pc && isActive) || sigHelloTimer) {
-    banner.classList.add(currentRtcRole === 'sender' ? 'sending' : 'receiving');
-    badge.textContent = currentRtcRole === 'sender' ? '📡 送信待機中...' : '📥 受信待機中...';
-    detail.textContent = `合言葉: ${currentRoomCode} (${connState})`;
-    rackTitle.textContent = currentRtcRole === 'sender' ? 'SEND' : 'RCV';
-    connBtn.textContent = '切断';
-    connBtn.classList.add('disconnect');
-    commChip.classList.remove('on');
-  } else {
-    banner.classList.add('idle');
-    badge.textContent = '通信: 未接続';
-    detail.textContent = (state.lastRtcRole && state.lastRoomCode)
-      ? `前回: ${state.lastRtcRole === 'sender' ? '送信' : '受信'} [${state.lastRoomCode}]`
-      : '待機中';
-    rackTitle.textContent = 'COMM';
-    connBtn.textContent = (state.lastRtcRole && state.lastRoomCode) ? '再接続' : '接続';
-    commChip.classList.remove('on');
-  }
-
-  $('btn-comm-mute').classList.toggle('on', state.commMuted);
-  $('btn-comm-solo').classList.toggle('on', state.commSolo);
+function stopLocalVideo() {
+  if (mixTimer) { clearInterval(mixTimer); mixTimer = null; }
+  if (mixCamVideoEl) { mixCamVideoEl.srcObject = null; mixCamVideoEl = null; }
+  if (mixScreenVideoEl) { mixScreenVideoEl.srcObject = null; mixScreenVideoEl = null; }
+  if (localCamStream) { localCamStream.getTracks().forEach((t) => t.stop()); localCamStream = null; }
+  if (localScreenStream) { localScreenStream.getTracks().forEach((t) => t.stop()); localScreenStream = null; }
+  if (localVideoStream) { localVideoStream.getTracks().forEach((t) => t.stop()); localVideoStream = null; }
+  const flipBtn = $('btn-flip-cam');
+  if (flipBtn) flipBtn.classList.add('hidden');
+  renderVideoStage();
 }
 
-function setRtcStatusAll(text, connStateOverride = null) {
-  $('rtc-status').textContent = `状態: ${text}`;
-  $('rtc-sender-status').textContent = `状態: ${text}`;
-  $('rtc-receiver-status').textContent = `状態: ${text}`;
-  updateCommVisuals(connStateOverride || (pc ? pc.connectionState : 'closed'));
+async function startLocalVideo(sourceType, qualityKey) {
+  stopLocalVideo();
+  if (!sourceType || sourceType === 'none' || currentCommMode === 'recv') return null;
+
+  const prof = VIDEO_PROFILES[qualityKey] || VIDEO_PROFILES['480p'];
+
+  if (sourceType === 'camera') {
+    localCamStream = await navigator.mediaDevices.getUserMedia({
+      video: { width: { ideal: prof.width }, height: { ideal: prof.height }, frameRate: { ideal: 24 }, facingMode: camFacingMode },
+      audio: false
+    });
+    localVideoStream = localCamStream;
+    $('btn-flip-cam').classList.remove('hidden');
+  } else if (sourceType === 'screen') {
+    if (!navigator.mediaDevices.getDisplayMedia) {
+      throw new Error('このブラウザ/OSは画面共有に対応していません（iOS Safari非対応）');
+    }
+    localScreenStream = await navigator.mediaDevices.getDisplayMedia({
+      video: { width: { ideal: prof.width }, height: { ideal: prof.height }, frameRate: { ideal: 24 } },
+      audio: false
+    });
+    localScreenStream.getVideoTracks()[0].onended = () => {
+      if (currentCommMode && currentCommMode !== 'recv') {
+        state.lastVideoSource = 'none';
+        stopLocalVideo();
+      }
+    };
+    localVideoStream = localScreenStream;
+  } else if (sourceType === 'both') {
+    if (!navigator.mediaDevices.getDisplayMedia) {
+      throw new Error('このブラウザ/OSは画面共有に対応していません（iOS Safari非対応）');
+    }
+    localScreenStream = await navigator.mediaDevices.getDisplayMedia({
+      video: { width: { ideal: prof.width }, height: { ideal: prof.height }, frameRate: { ideal: 24 } },
+      audio: false
+    });
+    localCamStream = await navigator.mediaDevices.getUserMedia({
+      video: { width: { ideal: 320 }, height: { ideal: 180 }, frameRate: { ideal: 24 }, facingMode: camFacingMode },
+      audio: false
+    });
+    $('btn-flip-cam').classList.remove('hidden');
+
+    const canvas = document.getElementById('mix-video-canvas');
+    canvas.width = prof.width;
+    canvas.height = prof.height;
+    const ctx = canvas.getContext('2d');
+
+    mixScreenVideoEl = document.createElement('video');
+    mixScreenVideoEl.muted = true;
+    mixScreenVideoEl.playsInline = true;
+    mixScreenVideoEl.srcObject = localScreenStream;
+    await mixScreenVideoEl.play().catch(() => {});
+
+    mixCamVideoEl = document.createElement('video');
+    mixCamVideoEl.muted = true;
+    mixCamVideoEl.playsInline = true;
+    mixCamVideoEl.srcObject = localCamStream;
+    await mixCamVideoEl.play().catch(() => {});
+
+    mixTimer = setInterval(() => {
+      ctx.fillStyle = '#000';
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+      if (mixScreenVideoEl && mixScreenVideoEl.readyState >= 2) {
+        ctx.drawImage(mixScreenVideoEl, 0, 0, canvas.width, canvas.height);
+      }
+      if (mixCamVideoEl && mixCamVideoEl.readyState >= 2) {
+        const w = Math.round(canvas.width * 0.28);
+        const h = Math.round(w * 9 / 16);
+        const x = canvas.width - w - 12;
+        const y = canvas.height - h - 12;
+        ctx.fillStyle = '#00e5ff';
+        ctx.fillRect(x - 2, y - 2, w + 4, h + 4);
+        ctx.drawImage(mixCamVideoEl, x, y, w, h);
+      }
+    }, Math.round(1000 / 24));
+
+    localVideoStream = canvas.captureStream(24);
+    localScreenStream.getVideoTracks()[0].onended = () => stopLocalVideo();
+  }
+
+  renderVideoStage();
+  return localVideoStream;
+}
+
+function renderVideoStage() {
+  const stage = $('video-stage');
+  const grid = $('video-grid');
+  if (!stage || !grid) return;
+
+  grid.innerHTML = '';
+  let hasAnyVideo = false;
+
+  if (localVideoStream && localVideoStream.getVideoTracks().length > 0) {
+    hasAnyVideo = true;
+    const tile = uiDoc().createElement('div');
+    tile.className = 'video-tile';
+    const v = uiDoc().createElement('video');
+    v.muted = true;
+    v.playsInline = true;
+    v.autoplay = true;
+    v.srcObject = localVideoStream;
+    v.play().catch(() => {});
+    const lbl = uiDoc().createElement('div');
+    lbl.className = 'video-tile-label';
+    lbl.textContent = '自分 (送信プレビュー)';
+    tile.appendChild(v);
+    tile.appendChild(lbl);
+    grid.appendChild(tile);
+  }
+
+  peers.forEach((pInfo, rPeerId) => {
+    if (!pInfo.remoteStream) return;
+    const hasVid = pInfo.remoteStream.getVideoTracks().length > 0;
+    if (hasVid) hasAnyVideo = true;
+
+    const tile = uiDoc().createElement('div');
+    tile.className = hasVid ? 'video-tile' : 'hidden';
+    const v = uiDoc().createElement('video');
+    v.playsInline = true;
+    v.autoplay = true;
+    v.muted = !isAppleMobile;
+    v.srcObject = pInfo.remoteStream;
+    v.play().catch(() => {});
+    pInfo.mediaEl = v;
+
+    if (hasVid) {
+      const lbl = uiDoc().createElement('div');
+      lbl.className = 'video-tile-label';
+      lbl.textContent = `相手 (${rPeerId.slice(3, 7)})`;
+      tile.appendChild(v);
+      tile.appendChild(lbl);
+    }
+    grid.appendChild(tile);
+  });
+
+  stage.classList.toggle('hidden', !hasAnyVideo);
+  applyCommGains();
+}
+
+function applyCommGains() {
+  const effectiveComm = state.commMuted ? 0 : state.commVol;
+
+  if (isAppleMobile) {
+    peers.forEach((pInfo) => {
+      if (pInfo.mediaEl) {
+        pInfo.mediaEl.muted = !!state.commMuted;
+        pInfo.mediaEl.volume = Math.max(0, Math.min(1, effectiveComm));
+      }
+    });
+  }
+
+  if (!audioCtx) return;
+  const now = audioCtx.currentTime;
+  if (broadcastBus) broadcastBus.gain.setTargetAtTime(effectiveComm, now, 0.015);
+  if (rtcRemoteGain) rtcRemoteGain.gain.setTargetAtTime(isAppleMobile ? 0 : effectiveComm, now, 0.015);
+  if (samplerBus) samplerBus.gain.setTargetAtTime(state.commSolo ? 0 : 1, now, 0.015);
 }
 
 function boostOpusSdp(sdp) {
@@ -1294,217 +1407,315 @@ function boostOpusSdp(sdp) {
   );
 }
 
+function boostVideoCodecSdp(sdp, preferH265) {
+  if (!preferH265) return sdp;
+  const lines = sdp.split('\r\n');
+  const mLineIdx = lines.findIndex((l) => l.startsWith('m=video '));
+  if (mLineIdx === -1) return sdp;
+
+  const h265Pts = [];
+  lines.forEach((l) => {
+    const m = l.match(/^a=rtpmap:(\d+)\s+(H265|HEVC)\/90000/i);
+    if (m) h265Pts.push(m[1]);
+  });
+  if (h265Pts.length === 0) return sdp;
+
+  const parts = lines[mLineIdx].split(' ');
+  const header = parts.slice(0, 3);
+  const pts = parts.slice(3);
+  const reordered = [
+    ...h265Pts.filter((p) => pts.includes(p)),
+    ...pts.filter((p) => !h265Pts.includes(p))
+  ];
+  lines[mLineIdx] = [...header, ...reordered].join(' ');
+  return lines.join('\r\n');
+}
+
+async function applyVideoBitrate(pc, qualityKey) {
+  const prof = VIDEO_PROFILES[qualityKey] || VIDEO_PROFILES['480p'];
+  for (const sender of pc.getSenders()) {
+    if (sender.track && sender.track.kind === 'video') {
+      try {
+        const params = sender.getParameters();
+        if (!params.encodings || params.encodings.length === 0) {
+          params.encodings = [{}];
+        }
+        params.encodings[0].maxBitrate = prof.bitrate;
+        await sender.setParameters(params);
+      } catch {}
+    }
+  }
+}
+
+function cleanupPeer(remotePeerId) {
+  const pInfo = peers.get(remotePeerId);
+  if (!pInfo) return;
+  if (pInfo.audioSrc) {
+    try { pInfo.audioSrc.disconnect(); } catch {}
+  }
+  if (pInfo.mediaEl) pInfo.mediaEl.srcObject = null;
+  if (pInfo.pc) {
+    try { pInfo.pc.close(); } catch {}
+  }
+  peers.delete(remotePeerId);
+  renderVideoStage();
+}
+
+function getConnectedCount() {
+  let c = 0;
+  peers.forEach((p) => { if (p.pc && p.pc.connectionState === 'connected') c++; });
+  return c;
+}
+
+function updateCommVisuals(statusOverride = null) {
+  const banner = $('comm-banner');
+  const badge = $('comm-badge');
+  const detail = $('receiver-status');
+  const rackTitle = $('comm-rack-title');
+  const connBtn = $('btn-comm-conn');
+  const commChip = $('btn-comm');
+
+  const connectedCount = getConnectedCount();
+  const isAlive = sigActive || peers.size > 0;
+
+  banner.classList.remove('sending', 'receiving', 'duplex', 'idle');
+  rackTitle.classList.remove('sending', 'receiving', 'duplex');
+  connBtn.classList.remove('on', 'disconnect');
+
+  const modeClass = currentCommMode === 'send' ? 'sending' : (currentCommMode === 'recv' ? 'receiving' : 'duplex');
+  const modeIcon = currentCommMode === 'send' ? '📡 送信中' : (currentCommMode === 'recv' ? '📥 受信中' : '🔄 送受信中');
+  const rackLabel = currentCommMode === 'send' ? 'SEND' : (currentCommMode === 'recv' ? 'RCV' : 'DUPLEX');
+
+  if (connectedCount > 0) {
+    banner.classList.add(modeClass);
+    badge.textContent = `${modeIcon} (${connectedCount}名)`;
+    detail.textContent = `[${currentRoomCode}] ${currentRtcRole === 'host' ? 'ホスト' : 'ゲスト'}`;
+    rackTitle.textContent = rackLabel;
+    rackTitle.classList.add(modeClass);
+    connBtn.textContent = '切断';
+    connBtn.classList.add('disconnect');
+    commChip.classList.add('on');
+  } else if (isAlive) {
+    banner.classList.add(modeClass);
+    badge.textContent = currentCommMode === 'send' ? '📡 送信待機中...' : (currentCommMode === 'recv' ? '📥 受信待機中...' : '🔄 送受信待機中...');
+    detail.textContent = statusOverride || `合言葉: ${currentRoomCode}`;
+    rackTitle.textContent = rackLabel;
+    connBtn.textContent = '切断';
+    connBtn.classList.add('disconnect');
+    commChip.classList.remove('on');
+  } else {
+    banner.classList.add('idle');
+    badge.textContent = '通信: 未接続';
+    detail.textContent = (state.lastRoomCode)
+      ? `前回: ${state.lastCommMode} [${state.lastRoomCode}]`
+      : '待機中';
+    rackTitle.textContent = 'COMM';
+    connBtn.textContent = state.lastRoomCode ? '再接続' : '接続';
+    commChip.classList.remove('on');
+  }
+
+  $('btn-comm-mute').classList.toggle('on', state.commMuted);
+  $('btn-comm-solo').classList.toggle('on', state.commSolo);
+}
+
+function setRtcStatusAll(text, stateOverride = null) {
+  if ($('rtc-status')) $('rtc-status').textContent = `状態: ${text}`;
+  updateCommVisuals(stateOverride || text);
+}
+
 function disconnectRtc(keepStatusText = null) {
   closeSignaling();
-  targetRemotePeerId = null;
-  activeOfferTarget = null;
-  pendingCandidates = [];
-
-  if (rtcRemoteSource) {
-    try { rtcRemoteSource.disconnect(); } catch {}
-    rtcRemoteSource = null;
-  }
-  const remoteAudio = document.getElementById('rtc-remote-audio');
-  if (remoteAudio) remoteAudio.srcObject = null;
-  if (pc) {
-    try { pc.close(); } catch {}
-    pc = null;
-  }
-  setRtcStatusAll(keepStatusText || '切断されました', 'closed');
+  Array.from(peers.keys()).forEach((id) => cleanupPeer(id));
+  stopLocalVideo();
+  setRtcStatusAll(keepStatusText || '切断されました');
 }
 
-function createPeer(role) {
-  if (pc) {
-    try { pc.close(); } catch {}
-    pc = null;
-  }
-  pendingCandidates = [];
-  currentRtcRole = role;
-  state.lastRtcRole = role;
-  saveMeta();
+function shouldConnectPair(myMode, theirMode) {
+  if (myMode === 'recv' && theirMode === 'recv') return false;
+  if (myMode === 'send' && theirMode === 'send') return false;
+  return true;
+}
 
-  pc = new RTCPeerConnection({
+function amIOfferer(myId, myMode, theirId, theirMode) {
+  if (myMode === 'send' && theirMode !== 'send') return true;
+  if (theirMode === 'send' && myMode !== 'send') return false;
+  if (myMode === 'duplex' && theirMode === 'recv') return true;
+  if (myMode === 'recv' && theirMode === 'duplex') return false;
+  return myId < theirId;
+}
+
+function createPeerForRemote(remotePeerId, remoteMode) {
+  cleanupPeer(remotePeerId);
+
+  const pc = new RTCPeerConnection({
     iceServers: [{ urls: 'stun:stun.l.google.com:19302' }]
   });
+  const pInfo = {
+    pc,
+    mode: remoteMode,
+    pendingCandidates: [],
+    remoteStream: new MediaStream(),
+    audioSrc: null,
+    mediaEl: null
+  };
+  peers.set(remotePeerId, pInfo);
+
+  // 自分の送信トラックを登録 (send / duplex のみ)
+  if (currentCommMode === 'send' || currentCommMode === 'duplex') {
+    rtcStreamDest.stream.getAudioTracks().forEach((t) => pc.addTrack(t, rtcStreamDest.stream));
+    if (localVideoStream) {
+      localVideoStream.getVideoTracks().forEach((t) => pc.addTrack(t, localVideoStream));
+    }
+  }
+
   pc.onicecandidate = (ev) => {
-    if (ev.candidate && targetRemotePeerId) {
-      sendSignalMsg({
-        type: 'candidate',
-        from: myPeerId,
-        to: targetRemotePeerId,
-        candidate: ev.candidate
-      });
+    if (ev.candidate) {
+      sendSignalMsg({ type: 'candidate', from: myPeerId, to: remotePeerId, candidate: ev.candidate });
     }
   };
+
   pc.onconnectionstatechange = () => {
-    const st = pc ? pc.connectionState : 'closed';
+    const st = pc.connectionState;
     if (st === 'connected') {
-      if (sigHelloTimer) { clearInterval(sigHelloTimer); sigHelloTimer = null; }
-      setRtcStatusAll('接続完了！音声通信中', 'connected');
-      $('modal-rtc-sender').classList.add('hidden');
-      $('modal-rtc-receiver').classList.add('hidden');
-    } else if (st === 'failed' || st === 'disconnected') {
-      setRtcStatusAll(`接続中断 (${st}) - 再接続ボタンを押してください`, st);
+      applyVideoBitrate(pc, state.lastVideoQuality || '480p');
+      setRtcStatusAll(`接続完了 (${getConnectedCount()}名と通信中)`);
+      if ($('modal-comm')) $('modal-comm').classList.add('hidden');
+    } else if (st === 'failed' || st === 'closed') {
+      cleanupPeer(remotePeerId);
+      setRtcStatusAll(`相手との接続が切れました (${st})`);
     } else {
-      setRtcStatusAll(st, st);
+      updateCommVisuals(st);
     }
   };
+
   pc.ontrack = async (ev) => {
-    try {
-      await ensureAudio();
-      const remoteStream = (ev.streams && ev.streams[0]) ? ev.streams[0] : new MediaStream([ev.track]);
-      const remoteAudio = document.getElementById('rtc-remote-audio');
-      remoteAudio.srcObject = remoteStream;
-      remoteAudio.muted = !isAppleMobile;
-      await remoteAudio.play().catch(() => {});
+    await ensureAudio();
+    pInfo.remoteStream.addTrack(ev.track);
 
-      if (!isAppleMobile) {
-        if (rtcRemoteSource) {
-          try { rtcRemoteSource.disconnect(); } catch {}
-        }
-        rtcRemoteSource = audioCtx.createMediaStreamSource(remoteStream);
-        rtcRemoteSource.connect(rtcRemoteGain);
-      }
-      applyCommGains();
-      updateCommVisuals(pc ? pc.connectionState : 'connected');
-    } catch (err) {
-      setRtcStatusAll(`受信音声初期化エラー: ${err.message}`, 'failed');
+    if (ev.track.kind === 'audio' && !isAppleMobile) {
+      if (pInfo.audioSrc) { try { pInfo.audioSrc.disconnect(); } catch {} }
+      const audioOnlyStream = new MediaStream([ev.track]);
+      pInfo.audioSrc = audioCtx.createMediaStreamSource(audioOnlyStream);
+      pInfo.audioSrc.connect(rtcRemoteGain);
     }
+    ev.track.onended = () => renderVideoStage();
+    renderVideoStage();
   };
-  return pc;
+
+  return pInfo;
 }
 
-async function flushPendingCandidates() {
-  if (!pc || !pc.remoteDescription) return;
-  while (pendingCandidates.length > 0) {
-    const cand = pendingCandidates.shift();
-    try { await pc.addIceCandidate(cand); } catch {}
+async function flushCandidatesFor(pInfo) {
+  if (!pInfo || !pInfo.pc.remoteDescription) return;
+  while (pInfo.pendingCandidates.length > 0) {
+    const c = pInfo.pendingCandidates.shift();
+    try { await pInfo.pc.addIceCandidate(c); } catch {}
   }
 }
 
-async function startRoomConnection(role, roomCode) {
+async function startRoomConnection({ roomCode, role, mode, videoSource, videoQuality, preferH265 }) {
   const cleanRoom = (roomCode || '').trim();
-  if (!cleanRoom) {
-    uiAlert('合言葉を入力してください');
-    return;
-  }
+  if (!cleanRoom) return uiAlert('合言葉を入力してください');
 
   await ensureAudio();
-  if (role === 'receiver') {
-    const ra = document.getElementById('rtc-remote-audio');
-    if (ra) {
-      ra.muted = true;
-      ra.play().catch(() => {});
-    }
-  }
+  disconnectRtc('準備中...');
 
-  disconnectRtc('シグナリング接続中...');
   currentRtcRole = role;
+  currentCommMode = mode;
   currentRoomCode = cleanRoom;
+
   state.lastRtcRole = role;
+  state.lastCommMode = mode;
   state.lastRoomCode = cleanRoom;
+  state.lastVideoSource = videoSource;
+  state.lastVideoQuality = videoQuality;
+  state.preferH265 = preferH265;
   saveMeta();
 
-  $('rtc-sender-room-label').textContent = cleanRoom;
-  $('rtc-receiver-room-label').textContent = cleanRoom;
-  setRtcStatusAll(`合言葉 [${cleanRoom}] で相手を探しています...`, 'connecting');
+  try {
+    if (videoSource !== 'none' && mode !== 'recv') {
+      setRtcStatusAll('カメラ / 画面を取得中...');
+      await startLocalVideo(videoSource, videoQuality);
+    }
+  } catch (err) {
+    setRtcStatusAll(`映像取得エラー: ${err.message}`);
+    return uiAlert(`映像の取得に失敗しました: ${err.message}`);
+  }
+
+  setRtcStatusAll(`合言葉 [${cleanRoom}] で待機・探索中...`);
 
   await openSignaling(
     cleanRoom,
     () => {
-      const announce = () => {
-        if (pc && pc.connectionState === 'connected') return;
-        sendSignalMsg({
-          type: role === 'sender' ? 'sender-ready' : 'receiver-ready',
-          from: myPeerId
-        });
+      const sendPresence = () => {
+        sendSignalMsg({ type: 'presence', from: myPeerId, role: currentRtcRole, mode: currentCommMode });
       };
-      announce();
-      sigHelloTimer = setInterval(announce, 1800);
+      sendPresence();
+      sigHelloTimer = setInterval(sendPresence, 2200);
     },
     async (msg) => {
       try {
         if (msg.to && msg.to !== myPeerId) return;
 
-        if (role === 'sender') {
-          if (msg.type === 'receiver-ready') {
-            if (activeOfferTarget === msg.from && pc && ['connecting', 'connected'].includes(pc.connectionState)) {
-              return;
-            }
-            activeOfferTarget = msg.from;
-            targetRemotePeerId = msg.from;
-            setRtcStatusAll('受信側を発見！接続交渉中...', 'connecting');
+        if (msg.type === 'presence') {
+          if (!shouldConnectPair(currentCommMode, msg.mode)) return;
+          const existing = peers.get(msg.from);
+          if (existing && ['connecting', 'connected'].includes(existing.pc.connectionState)) return;
 
-            const peer = createPeer('sender');
-            rtcStreamDest.stream.getAudioTracks().forEach((t) => peer.addTrack(t, rtcStreamDest.stream));
-            const offer = await peer.createOffer();
-            offer.sdp = boostOpusSdp(offer.sdp);
-            await peer.setLocalDescription(offer);
-
-            sendSignalMsg({
-              type: 'offer',
-              from: myPeerId,
-              to: msg.from,
-              sdp: peer.localDescription
-            });
-          } else if (msg.type === 'answer' && pc && msg.from === targetRemotePeerId) {
-            await pc.setRemoteDescription(msg.sdp);
-            await flushPendingCandidates();
-            setRtcStatusAll('P2P接続を確立しています...', 'connecting');
-          } else if (msg.type === 'candidate' && msg.from === targetRemotePeerId) {
-            if (pc && pc.remoteDescription) {
-              await pc.addIceCandidate(msg.candidate);
-            } else {
-              pendingCandidates.push(msg.candidate);
-            }
+          if (amIOfferer(myPeerId, currentCommMode, msg.from, msg.mode)) {
+            const pInfo = createPeerForRemote(msg.from, msg.mode);
+            let offer = await pInfo.pc.createOffer();
+            let sdp = boostOpusSdp(offer.sdp);
+            sdp = boostVideoCodecSdp(sdp, state.preferH265);
+            await pInfo.pc.setLocalDescription({ type: 'offer', sdp });
+            sendSignalMsg({ type: 'offer', from: myPeerId, to: msg.from, mode: currentCommMode, sdp: pInfo.pc.localDescription });
           }
-        } else if (role === 'receiver') {
-          if (msg.type === 'sender-ready') {
-            sendSignalMsg({ type: 'receiver-ready', from: myPeerId, to: msg.from });
-          } else if (msg.type === 'offer') {
-            targetRemotePeerId = msg.from;
-            setRtcStatusAll('送信側と接続交渉中...', 'connecting');
-            const peer = createPeer('receiver');
-            await peer.setRemoteDescription(msg.sdp);
-            await flushPendingCandidates();
-            const answer = await peer.createAnswer();
-            answer.sdp = boostOpusSdp(answer.sdp);
-            await peer.setLocalDescription(answer);
-
-            sendSignalMsg({
-              type: 'answer',
-              from: myPeerId,
-              to: msg.from,
-              sdp: peer.localDescription
-            });
-          } else if (msg.type === 'candidate' && msg.from === targetRemotePeerId) {
-            if (pc && pc.remoteDescription) {
-              await pc.addIceCandidate(msg.candidate);
+        } else if (msg.type === 'offer') {
+          if (!shouldConnectPair(currentCommMode, msg.mode)) return;
+          const pInfo = createPeerForRemote(msg.from, msg.mode);
+          await pInfo.pc.setRemoteDescription(msg.sdp);
+          await flushCandidatesFor(pInfo);
+          const answer = await pInfo.pc.createAnswer();
+          let sdp = boostOpusSdp(answer.sdp);
+          sdp = boostVideoCodecSdp(sdp, state.preferH265);
+          await pInfo.pc.setLocalDescription({ type: 'answer', sdp });
+          sendSignalMsg({ type: 'answer', from: myPeerId, to: msg.from, mode: currentCommMode, sdp: pInfo.pc.localDescription });
+        } else if (msg.type === 'answer') {
+          const pInfo = peers.get(msg.from);
+          if (pInfo && pInfo.pc.signalingState === 'have-local-offer') {
+            await pInfo.pc.setRemoteDescription(msg.sdp);
+            await flushCandidatesFor(pInfo);
+          }
+        } else if (msg.type === 'candidate') {
+          const pInfo = peers.get(msg.from);
+          if (pInfo) {
+            if (pInfo.pc.remoteDescription) {
+              await pInfo.pc.addIceCandidate(msg.candidate);
             } else {
-              pendingCandidates.push(msg.candidate);
+              pInfo.pendingCandidates.push(msg.candidate);
             }
           }
         }
       } catch (err) {
-        setRtcStatusAll(`接続エラー: ${err.message}`, 'failed');
+        setRtcStatusAll(`接続エラー: ${err.message}`);
       }
     }
   );
 }
 
 async function replayLastRtcConnection() {
-  if (!state.lastRtcRole || !state.lastRoomCode) {
-    $('rtc-room-input').value = state.lastRoomCode || '';
+  if (!state.lastRoomCode || !state.lastRtcRole) {
     $('modal-comm').classList.remove('hidden');
     return;
   }
-  $('modal-comm').classList.add('hidden');
-  if (state.lastRtcRole === 'sender') {
-    $('modal-rtc-sender').classList.remove('hidden');
-  } else {
-    $('modal-rtc-receiver').classList.remove('hidden');
-  }
-  await startRoomConnection(state.lastRtcRole, state.lastRoomCode);
+  await startRoomConnection({
+    roomCode: state.lastRoomCode,
+    role: state.lastRtcRole,
+    mode: state.lastCommMode || 'duplex',
+    videoSource: state.lastVideoSource || 'none',
+    videoQuality: state.lastVideoQuality || '480p',
+    preferH265: state.preferH265 !== false
+  });
 }
 
 // ===== 8. 高速音声エンコード (Ogg Opus / ADTS AAC) & Store ZIP パッケージ =====
@@ -1821,7 +2032,7 @@ function readZip(arrayBuffer) {
   return files;
 }
 
-// ===== 9. UI 描画 & 再生中マーク同期 & マルチタッチ縦フェーダー =====
+// ===== 9. UI 描画 =====
 function saveMeta() {
   dbSet('meta', 'appState', state);
 }
@@ -2136,7 +2347,7 @@ function progressLoop() {
   requestAnimationFrame(progressLoop);
 }
 
-// ===== 10. パッド詳細編集モーダル & 波形ズーム & ボックス連動カーソル =====
+// ===== 10. パッド詳細編集モーダル =====
 let editingPad = null;
 let editingBuffer = null;
 let waveZoom = 1;
@@ -2599,6 +2810,68 @@ function escapeHtml(s) {
   return String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 }
 
+function setupGuestModeFromUrl() {
+  const params = new URLSearchParams(location.search);
+  const role = params.get('role');
+  const room = params.get('room');
+  if (role !== 'guest' || !room) return;
+
+  const mode = params.get('mode') || 'duplex';
+  const exp = parseInt(params.get('exp') || '0', 10);
+
+  $('guest-view').classList.remove('hidden');
+  $('tab-bar').classList.add('hidden');
+  document.querySelector('.playlist-strip').classList.add('hidden');
+  $('pad-grid').classList.add('hidden');
+
+  if (exp > 0 && Date.now() / 1000 > exp) {
+    $('guest-exp-label').textContent = '有効期限切れ';
+    $('guest-mode-desc').textContent = 'このゲスト専用一時URLは有効期限が切れています。ホストに新しいURLを発行してもらってください。';
+    $('btn-guest-connect').disabled = true;
+    return;
+  }
+
+  const modeLabel = mode === 'send' ? '送信のみ' : (mode === 'recv' ? '受信のみ' : '送受信コラボ');
+  $('guest-exp-label').textContent = exp > 0 ? `期限: ${new Date(exp * 1000).toLocaleString()}` : '無期限';
+  $('guest-mode-desc').textContent = `合言葉 [${room}] / あなたの役割: ゲスト (${modeLabel})`;
+
+  if (mode === 'recv') {
+    $('guest-video-src').disabled = true;
+    $('btn-guest-apply-video').disabled = true;
+  }
+
+  $('btn-guest-connect').onclick = () => {
+    startRoomConnection({
+      roomCode: room,
+      role: 'guest',
+      mode,
+      videoSource: $('guest-video-src').value,
+      videoQuality: '480p',
+      preferH265: true
+    });
+  };
+  $('btn-guest-disconnect').onclick = () => disconnectRtc();
+  $('btn-guest-mic').onclick = toggleMic;
+  $('btn-guest-apply-video').onclick = async () => {
+    if (sigActive) {
+      await startRoomConnection({
+        roomCode: room,
+        role: 'guest',
+        mode,
+        videoSource: $('guest-video-src').value,
+        videoQuality: '480p',
+        preferH265: true
+      });
+    }
+  };
+  $('btn-guest-show-sampler').onclick = () => {
+    $('tab-bar').classList.remove('hidden');
+    document.querySelector('.playlist-strip').classList.remove('hidden');
+    $('pad-grid').classList.remove('hidden');
+    $('guest-view').classList.add('hidden');
+  };
+}
+
 async function init() {
   if ('serviceWorker' in navigator) {
     navigator.serviceWorker.register('./sw.js').catch(console.warn);
@@ -2620,13 +2893,10 @@ async function init() {
   syncFxUiFromState();
   bindFxEvents();
   bindStorageEvents();
-  updateCommVisuals('closed');
+  updateCommVisuals();
   progressLoop();
 
-  // 画面拡大率スライダー
-  $('ui-scale').oninput = (e) => {
-    applyUiScale(parseFloat(e.target.value));
-  };
+  $('ui-scale').oninput = (e) => applyUiScale(parseFloat(e.target.value));
   $('ui-scale').onchange = () => saveMeta();
   $('btn-ui-scale-reset').onclick = () => {
     applyUiScale(1.0);
@@ -2636,6 +2906,23 @@ async function init() {
   $('btn-mic').onclick = toggleMic;
   $('btn-pip').onclick = togglePiP;
   $('btn-stop-all').onclick = stopAllPads;
+
+  $('btn-video-expand').onclick = () => {
+    $('video-stage').classList.toggle('expanded');
+  };
+  $('btn-flip-cam').onclick = async () => {
+    camFacingMode = camFacingMode === 'user' ? 'environment' : 'user';
+    if (currentCommMode && sigActive) {
+      await startRoomConnection({
+        roomCode: currentRoomCode,
+        role: currentRtcRole,
+        mode: currentCommMode,
+        videoSource: state.lastVideoSource,
+        videoQuality: state.lastVideoQuality,
+        preferH265: state.preferH265
+      });
+    }
+  };
 
   $('btn-mic-fx-toggle').onclick = async () => {
     await ensureAudio();
@@ -2691,7 +2978,7 @@ async function init() {
     await ensureAudio();
     state.commMuted = !state.commMuted;
     applyCommGains();
-    updateCommVisuals(pc ? pc.connectionState : 'closed');
+    updateCommVisuals();
     saveMeta();
   };
 
@@ -2699,12 +2986,12 @@ async function init() {
     await ensureAudio();
     state.commSolo = !state.commSolo;
     applyCommGains();
-    updateCommVisuals(pc ? pc.connectionState : 'closed');
+    updateCommVisuals();
     saveMeta();
   };
 
   $('btn-comm-conn').onclick = async () => {
-    const isAlive = (pc && ['connected', 'connecting', 'new'].includes(pc.connectionState)) || !!sigHelloTimer;
+    const isAlive = sigActive || peers.size > 0;
     if (isAlive) {
       disconnectRtc();
     } else {
@@ -2886,7 +3173,17 @@ async function init() {
     if (!$('rtc-room-input').value) {
       $('rtc-room-input').value = state.lastRoomCode || `cue-${Math.floor(1000 + Math.random() * 9000)}`;
     }
+    $('rtc-role-select').value = state.lastRtcRole || 'host';
+    $('rtc-mode-select').value = state.lastCommMode || 'duplex';
+    $('rtc-video-source').value = state.lastVideoSource || 'none';
+    $('rtc-video-quality').value = state.lastVideoQuality || '480p';
+    $('rtc-prefer-h265').checked = state.preferH265 !== false;
+    $('host-invite-block').classList.toggle('hidden', $('rtc-role-select').value !== 'host');
     $('modal-comm').classList.remove('hidden');
+  };
+
+  $('rtc-role-select').onchange = (e) => {
+    $('host-invite-block').classList.toggle('hidden', e.target.value !== 'host');
   };
 
   qsa('.btn-close').forEach((btn) => {
@@ -2897,34 +3194,49 @@ async function init() {
     $('rtc-room-input').value = `cue-${Math.floor(1000 + Math.random() * 9000)}`;
   };
 
-  $('btn-open-rtc-sender').onclick = async () => {
-    const room = $('rtc-room-input').value;
-    if (!room.trim()) return uiAlert('合言葉を入力してください');
-    $('modal-comm').classList.add('hidden');
-    $('modal-rtc-sender').classList.remove('hidden');
-    await startRoomConnection('sender', room);
+  // ホスト用：ゲスト専用一時URL発行＆コピー
+  $('btn-rtc-gen-invite').onclick = async () => {
+    const room = $('rtc-room-input').value.trim();
+    if (!room) return uiAlert('先に合言葉を入力または自動生成してください');
+
+    const hostMode = $('rtc-mode-select').value;
+    let guestMode = $('rtc-invite-guest-mode').value;
+    if (guestMode === 'auto') {
+      guestMode = hostMode === 'send' ? 'recv' : (hostMode === 'recv' ? 'send' : 'duplex');
+    }
+    const ttl = parseInt($('rtc-invite-ttl').value, 10);
+    const exp = ttl > 0 ? Math.floor(Date.now() / 1000) + ttl : 0;
+
+    const url = new URL(location.href);
+    url.search = '';
+    url.searchParams.set('room', room);
+    url.searchParams.set('role', 'guest');
+    url.searchParams.set('mode', guestMode);
+    if (exp > 0) url.searchParams.set('exp', String(exp));
+
+    const inviteUrl = url.toString();
+    $('rtc-invite-url-box').value = inviteUrl;
+    try {
+      await uiWin().navigator.clipboard.writeText(inviteUrl);
+      setRtcStatusAll('ゲスト用一時URLを発行＆コピーしました');
+    } catch {}
   };
 
-  $('btn-open-rtc-receiver').onclick = async () => {
-    const room = $('rtc-room-input').value;
-    if (!room.trim()) return uiAlert('合言葉を入力してください');
-    $('modal-comm').classList.add('hidden');
-    $('modal-rtc-receiver').classList.remove('hidden');
-    await startRoomConnection('receiver', room);
+  $('btn-rtc-start').onclick = async () => {
+    await startRoomConnection({
+      roomCode: $('rtc-room-input').value,
+      role: $('rtc-role-select').value,
+      mode: $('rtc-mode-select').value,
+      videoSource: $('rtc-video-source').value,
+      videoQuality: $('rtc-video-quality').value,
+      preferH265: $('rtc-prefer-h265').checked
+    });
   };
 
   $('btn-rtc-replay').onclick = replayLastRtcConnection;
   $('btn-rtc-disconnect-modal').onclick = () => disconnectRtc();
 
-  $('btn-rtc-retry-s').onclick = () => startRoomConnection('sender', currentRoomCode || $('rtc-room-input').value);
-  $('btn-rtc-retry-r').onclick = () => startRoomConnection('receiver', currentRoomCode || $('rtc-room-input').value);
-
-  $('btn-rtc-copy-room-s').onclick = () => {
-    uiWin().navigator.clipboard.writeText(currentRoomCode);
-  };
-  $('btn-rtc-copy-room-r').onclick = () => {
-    uiWin().navigator.clipboard.writeText(currentRoomCode);
-  };
+  setupGuestModeFromUrl();
 }
 
 init();
