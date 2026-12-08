@@ -35,6 +35,7 @@
             <button id="btn-pip" class="btn-chip" title="ミニ画面 / フロート再生">PiP</button>
             <button id="btn-storage" class="btn-chip" title="クラウド読込・保存">読込・保存💾</button>
             <button id="btn-comm" class="btn-chip" title="他端末と音声・映像通信">通信📡</button>
+            <button id="btn-dj" class="btn-chip" title="DJモード（フィルター/グリッチ/BPM同期）">DJ🎛</button>
           </div>
         </header>
 
@@ -233,6 +234,175 @@
       </div>
     </div>
 
+
+    <!-- DJモードモーダル -->
+    <div id="modal-dj" class="modal hidden">
+      <div class="modal-card dj-card">
+        <div class="modal-head">
+          <h3>DJモード 🎛</h3>
+          <div class="row-gap">
+            <button id="dj-layout-btn" class="btn-secondary" title="横長ターンテーブル配置＋全画面に切替">🖥 横長/全画面</button>
+            <button class="btn-close" data-close="modal-dj">✕</button>
+          </div>
+        </div>
+        <div class="modal-body">
+          <canvas id="dj-display" width="680" height="120" class="dj-display"></canvas>
+          <div class="dj-top-row">
+            <button id="dj-enable" class="btn-secondary dj-on-btn">DJ OFF</button>
+            <div class="dj-bpm-box">
+              <button id="dj-bpm-minus" class="btn-mini">−</button>
+              <div class="dj-bpm-read"><span id="dj-bpm-val">128</span><small>BPM</small></div>
+              <button id="dj-bpm-plus" class="btn-mini">＋</button>
+            </div>
+            <button id="dj-tap" class="btn-secondary">TAP</button>
+            <button id="dj-beat-reset" class="btn-secondary" title="次の小節頭をここに合わせる">⟲ 頭出し</button>
+          </div>
+          <input id="dj-bpm-slider" type="range" min="50" max="220" step="0.1" value="128" class="dj-bpm-slider" />
+
+          <div class="dj-stage">
+            <div class="dj-deck">
+              <div class="dj-deck-head"><span>💿 DISC 1</span><span id="dj1-now" class="dj-now">未ロード</span></div>
+              <div id="dj1-disc" class="dj-disc" title="ドラッグでスクラッチ / バックキュー">
+                <div class="dj-disc-groove"></div>
+                <div class="dj-disc-label">DISC 1<small>33⅓ · SCRATCH</small></div>
+                <div class="dj-disc-marker"></div>
+              </div>
+              <div id="dj1-tabs" class="dj-list-tabs"></div>
+              <div id="dj1-list" class="dj-track-list"></div>
+              <div class="dj-prog"><div id="dj1-prog-fill" class="dj-prog-fill"></div></div>
+              <div class="row-gap dj-deck-ctrl">
+                <button id="dj1-play" class="btn-primary">▶ 再生</button>
+                <button id="dj1-cue" class="btn-secondary">CUE</button>
+                <span id="dj1-time" class="dj-time">0:00 / 0:00</span>
+                <button id="dj1-add" class="btn-secondary">＋曲追加</button>
+                <input id="dj1-file" type="file" accept="audio/*" multiple hidden />
+              </div>
+              <div class="row-gap dj-deck-ctrl">
+                <button id="dj1-a" class="btn-secondary">A設定</button>
+                <button id="dj1-b" class="btn-secondary">B設定</button>
+                <button id="dj1-ab-clear" class="btn-secondary">AB解除</button>
+                <span id="dj1-ab-info" class="muted">A-B 未設定</span>
+              </div>
+              <div class="row-gap dj-deck-ctrl">
+                <button id="dj1-bpm" class="btn-secondary">BPM推定→全体に適用</button>
+                <button id="dj1-sync" class="btn-secondary dj-sync-btn">SYNC</button>
+                <span id="dj1-rate" class="dj-rate"></span>
+              </div>
+              <div class="row-gap dj-deck-ctrl">
+                <button id="dj1-pitch-mode" class="btn-secondary dj-pitch-btn" title="再生速度でピッチが変わる VINYL / 変わらない KEY LOCK を切替">💿 VINYL</button>
+                <span class="dj-factor-lab">SYNC倍率</span>
+                <button class="btn-mini dj-factor-btn" data-deck="1" data-factor="0.5">×0.5</button>
+                <button class="btn-mini dj-factor-btn" data-deck="1" data-factor="1">×1</button>
+                <button class="btn-mini dj-factor-btn" data-deck="1" data-factor="2">×2</button>
+              </div>
+            </div>
+                        <div class="dj-center">
+          <div class="row-gap dj-sync-row">
+            <span>SYNC先</span>
+            <select id="dj-sync-target">
+              <option value="master">設定BPM</option>
+              <option value="disc1">DISC1</option>
+              <option value="disc2">DISC2</option>
+            </select>
+            <span id="dj-sync-info" class="muted">—</span>
+            <button id="dj-beat-align" class="btn-secondary" title="もう一方のDISCの拍の位相を基準DISC（SYNC先、設定BPM時はDISC1）に合わせてシークします">🎯 頭合わせ (BEAT ALIGN)</button>
+            <span class="muted" style="font-size:11px;">※ピッチ挙動は各DISCの VINYL / KEY LOCK 設定に従います（スクラッチ中は常にバイナル式）</span>
+          </div>
+          <div class="dj-xfade-wrap">
+            <span>DISC1</span>
+            <input id="dj-xfade" type="range" min="-1" max="1" step="0.01" value="0" />
+            <span>DISC2</span>
+            <button id="dj-xfade-center" class="btn-mini">CENTER</button>
+            <span id="dj-xfade-val" class="muted">CENTER</span>
+          </div>
+          <section class="io-block">
+            <h4>効果音パッド（現在のタブのパッドをそのまま発音）</h4>
+            <div id="dj-minipads" class="dj-minipads"></div>
+          </section>
+          <div class="dj-pads">
+            <div class="dj-pad-wrap">
+              <div class="dj-pad-head"><span>🌀 VARIABLE FILTER</span><span id="dj-filter-val">OPEN</span></div>
+              <div id="dj-filter-pad" class="dj-xy-pad">
+                <div class="dj-xy-cross-h"></div><div class="dj-xy-cross-v"></div>
+                <div id="dj-filter-dot" class="dj-xy-dot"></div>
+                <span class="dj-xy-lab lab-l">HP</span><span class="dj-xy-lab lab-r">LP</span>
+                <span class="dj-xy-lab lab-t">RESO↑</span>
+              </div>
+              <label class="inline-check"><input id="dj-filter-hold" type="checkbox" />位置を保持（離しても戻らない）</label>
+            </div>
+            <div class="dj-pad-wrap">
+              <div class="dj-pad-head"><span>⚡ GLITCH（押してる間）</span><span id="dj-glitch-val">—</span></div>
+              <div id="dj-glitch-pad" class="dj-xy-pad glitch">
+                <div class="dj-xy-cross-h"></div><div class="dj-xy-cross-v"></div>
+                <div id="dj-glitch-dot" class="dj-xy-dot"></div>
+                <span class="dj-xy-lab lab-l">粗い</span><span class="dj-xy-lab lab-r">細かい</span>
+                <span class="dj-xy-lab lab-t">MIX↑</span>
+              </div>
+              <label class="inline-check"><input id="dj-glitch-hold" type="checkbox" />保持（離しても継続）</label>
+            </div>
+          </div>
+          <div class="row-gap dj-mode-row">
+            <button class="btn-secondary dj-mode-btn" data-mode="1">REPEAT</button>
+            <button class="btn-secondary dj-mode-btn" data-mode="2">REVERSE</button>
+            <button class="btn-secondary dj-mode-btn" data-mode="3">GATE</button>
+            <label class="inline-check"><input id="dj-quantize" type="checkbox" checked />クオンタイズ（拍の頭で発動）</label>
+          </div>
+          <section class="io-block">
+            <h4>BPM同期ディレイ</h4>
+            <div class="row-gap">
+              <label class="inline-check"><input id="dj-delay-sync" type="checkbox" checked />BPMに同期</label>
+              <select id="dj-delay-div">
+                <option value="0">1/2拍</option><option value="1">1/4拍</option><option value="2">付点1/4</option>
+                <option value="3" selected>1/8拍</option><option value="4">付点1/8</option><option value="5">1/16拍</option>
+              </select>
+              <span id="dj-delay-val" class="muted">—</span>
+            </div>
+            <div class="fx-row"><span>Feedback</span><input id="dj-delay-fb" type="range" min="0" max="0.85" step="0.01" value="0.38" /><span id="val-dj-delay-fb">38%</span></div>
+            <div class="fx-row"><span>Mix</span><input id="dj-delay-mix" type="range" min="0" max="1" step="0.02" value="0" /><span id="val-dj-delay-mix">0%</span></div>
+          </section>
+            </div>
+<div class="dj-deck">
+              <div class="dj-deck-head"><span>💿 DISC 2</span><span id="dj2-now" class="dj-now">未ロード</span></div>
+              <div id="dj2-disc" class="dj-disc" title="ドラッグでスクラッチ / バックキュー">
+                <div class="dj-disc-groove"></div>
+                <div class="dj-disc-label">DISC 2<small>33⅓ · SCRATCH</small></div>
+                <div class="dj-disc-marker"></div>
+              </div>
+              <div id="dj2-tabs" class="dj-list-tabs"></div>
+              <div id="dj2-list" class="dj-track-list"></div>
+              <div class="dj-prog"><div id="dj2-prog-fill" class="dj-prog-fill"></div></div>
+              <div class="row-gap dj-deck-ctrl">
+                <button id="dj2-play" class="btn-primary">▶ 再生</button>
+                <button id="dj2-cue" class="btn-secondary">CUE</button>
+                <span id="dj2-time" class="dj-time">0:00 / 0:00</span>
+                <button id="dj2-add" class="btn-secondary">＋曲追加</button>
+                <input id="dj2-file" type="file" accept="audio/*" multiple hidden />
+              </div>
+              <div class="row-gap dj-deck-ctrl">
+                <button id="dj2-a" class="btn-secondary">A設定</button>
+                <button id="dj2-b" class="btn-secondary">B設定</button>
+                <button id="dj2-ab-clear" class="btn-secondary">AB解除</button>
+                <span id="dj2-ab-info" class="muted">A-B 未設定</span>
+              </div>
+              <div class="row-gap dj-deck-ctrl">
+                <button id="dj2-bpm" class="btn-secondary">BPM推定→全体に適用</button>
+                <button id="dj2-sync" class="btn-secondary dj-sync-btn">SYNC</button>
+                <span id="dj2-rate" class="dj-rate"></span>
+              </div>
+              <div class="row-gap dj-deck-ctrl">
+                <button id="dj2-pitch-mode" class="btn-secondary dj-pitch-btn" title="再生速度でピッチが変わる VINYL / 変わらない KEY LOCK を切替">💿 VINYL</button>
+                <span class="dj-factor-lab">SYNC倍率</span>
+                <button class="btn-mini dj-factor-btn" data-deck="2" data-factor="0.5">×0.5</button>
+                <button class="btn-mini dj-factor-btn" data-deck="2" data-factor="1">×1</button>
+                <button class="btn-mini dj-factor-btn" data-deck="2" data-factor="2">×2</button>
+              </div>
+            </div>
+          </div>
+          <p class="muted" style="font-size:12px;">DJチェーンはサンプラーのマスター段とマイクの両方にかかります。グリッチの横軸は分割（1/1〜1/16拍）、縦軸はMIX。フィルターは中央=開放、左=HP、右=LP、縦=レゾナンス。プレイリストはDISC毎に独立（各5タブ）。KEY LOCKはブラウザの preservesPitch を使うため対応状況はブラウザ依存で、スクラッチ中は常にバイナル式になります。</p>
+        </div>
+      </div>
+    </div>
+
     <!-- エフェクターモーダル -->
     <div id="modal-fx" class="modal hidden">
       <div class="modal-card">
@@ -259,12 +429,20 @@
             <div class="fx-row"><span>Mid Gain</span><input id="fx-eq-mid" type="range" min="-18" max="18" step="0.5" value="0" /><span id="val-eq-mid">0dB</span></div>
             <div class="fx-row"><span>High Freq</span><input id="fx-eq-high-freq" type="range" min="2000" max="12000" step="200" value="4000" /><span id="val-eq-high-freq">4000Hz</span></div>
             <div class="fx-row"><span>High Gain</span><input id="fx-eq-high" type="range" min="-18" max="18" step="0.5" value="0" /><span id="val-eq-high">0dB</span></div>
+            <div class="fx-row"><span>LowMid Freq</span><input id="fx-eq-lowmid-freq" type="range" min="150" max="1200" step="10" value="400" /><span id="val-eq-lowmid-freq">400Hz</span></div>
+            <div class="fx-row"><span>LowMid Gain</span><input id="fx-eq-lowmid" type="range" min="-18" max="18" step="0.5" value="0" /><span id="val-eq-lowmid">0dB</span></div>
+            <div class="fx-row"><span>HighMid Freq</span><input id="fx-eq-highmid-freq" type="range" min="800" max="8000" step="50" value="2500" /><span id="val-eq-highmid-freq">2500Hz</span></div>
+            <div class="fx-row"><span>HighMid Gain</span><input id="fx-eq-highmid" type="range" min="-18" max="18" step="0.5" value="0" /><span id="val-eq-highmid">0dB</span></div>
           </section>
 
           <section class="io-block">
             <h4>コンプレッサー</h4>
             <div class="fx-row"><span>Threshold</span><input id="fx-comp-thresh" type="range" min="-50" max="0" step="1" value="0" /><span id="val-comp-thresh">0dB</span></div>
             <div class="fx-row"><span>Ratio</span><input id="fx-comp-ratio" type="range" min="1" max="20" step="0.5" value="1" /><span id="val-comp-ratio">1:1</span></div>
+            <div class="fx-row"><span>Knee</span><input id="fx-comp-knee" type="range" min="0" max="40" step="1" value="18" /><span id="val-comp-knee">18dB</span></div>
+            <div class="fx-row"><span>Attack</span><input id="fx-comp-attack" type="range" min="0.001" max="0.2" step="0.001" value="0.01" /><span id="val-comp-attack">10ms</span></div>
+            <div class="fx-row"><span>Release</span><input id="fx-comp-release" type="range" min="0.02" max="1" step="0.01" value="0.24" /><span id="val-comp-release">240ms</span></div>
+            <div class="fx-row"><span>Makeup</span><input id="fx-comp-makeup" type="range" min="0" max="24" step="0.5" value="0" /><span id="val-comp-makeup">0dB</span></div>
           </section>
 
           <section class="io-block">
@@ -294,6 +472,38 @@
               <span></span>
             </div>
             <div class="fx-row"><span>Reverb Mix</span><input id="fx-reverb-mix" type="range" min="0" max="1" step="0.02" value="0" /><span id="val-reverb-mix">0%</span></div>
+            <div class="fx-row"><span>Delay Feedback</span><input id="fx-delay-feedback" type="range" min="0" max="0.85" step="0.01" value="0.35" /><span id="val-delay-feedback">35%</span></div>
+            <div class="fx-row"><span>Delay Damping</span><input id="fx-delay-damping" type="range" min="800" max="16000" step="100" value="6500" /><span id="val-delay-damping">6500Hz</span></div>
+            <div class="fx-row"><span>Reverb PreDelay</span><input id="fx-reverb-predelay" type="range" min="0" max="0.2" step="0.005" value="0.02" /><span id="val-reverb-predelay">20ms</span></div>
+            <div class="fx-row"><span>Reverb Damping</span><input id="fx-reverb-damping" type="range" min="0.05" max="0.95" step="0.05" value="0.55" /><span id="val-reverb-damping">55%</span></div>
+          </section>
+
+          <section class="io-block">
+            <h4>バイノーラル (ヘッドホン再生 / 空間定位)</h4>
+            <label class="inline-check"><input id="fx-bin-enable" type="checkbox" checked />バイノーラルを有効にする</label>
+            <div class="fx-row"><span>Mode</span>
+              <select id="fx-bin-mode">
+                <option value="off">Off (通常ステレオ)</option>
+                <option value="hrtf">HRTF (ブラウザ内蔵・汎用頭部モデル)</option>
+                <option value="hrir">HRIR合成 (ITD/ILD/ピンナ・調整可)</option>
+                <option value="crossfeed">Crossfeed (外在化・疲労軽減)</option>
+              </select>
+              <span></span>
+            </div>
+            <div class="fx-row"><span>方位 Azimuth</span><input id="fx-bin-azimuth" type="range" min="-180" max="180" step="1" value="0" /><span id="val-bin-azimuth">0°</span></div>
+            <div class="fx-row"><span>仰角 Elevation</span><input id="fx-bin-elevation" type="range" min="-40" max="60" step="1" value="0" /><span id="val-bin-elevation">0°</span></div>
+            <div class="fx-row"><span>距離 Distance</span><input id="fx-bin-distance" type="range" min="0.25" max="8" step="0.05" value="1.2" /><span id="val-bin-distance">1.2m</span></div>
+            <div class="fx-row"><span>部屋感 Room (HRIR)</span><input id="fx-bin-room" type="range" min="0" max="1" step="0.05" value="0.25" /><span id="val-bin-room">25%</span></div>
+            <div class="fx-row"><span>Crossfeed量</span><input id="fx-bin-crossfeed" type="range" min="0" max="1" step="0.05" value="0.35" /><span id="val-bin-crossfeed">35%</span></div>
+            <div class="fx-row"><span>自動回転 Orbit</span><input id="fx-bin-orbit" type="range" min="-60" max="60" step="1" value="0" /><span id="val-bin-orbit">0°/s</span></div>
+            <div class="fx-row"><span>頭の大きさ Head</span><input id="fx-bin-head" type="range" min="0.85" max="1.15" step="0.01" value="1" /><span id="val-bin-head">1.00x</span></div>
+            <p style="font-size:12px;opacity:.75;">※ スピーカー再生時は Off 推奨。前後定位は HRIR モード＋小さな Orbit が最も安定します。</p>
+          </section>
+
+          <section class="io-block">
+            <h4>処理アクセラレーション (この端末)</h4>
+            <div id="fx-accel-status" style="font-size:12px;line-height:1.6;">検出中…</div>
+            <p style="font-size:12px;opacity:.75;">リアルタイムFXは AudioWorklet で処理します。WebGPU/WebNN はオフライン書き出し・IR計算・ニューラル系の補助にのみ使えます（ブラウザ仕様）。</p>
           </section>
         </div>
       </div>

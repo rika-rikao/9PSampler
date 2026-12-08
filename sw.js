@@ -1,4 +1,4 @@
-const CACHE_NAME = 'cuepad-pwa-v3'; // ←更新を反映させるためv2などに変更
+const CACHE_NAME = 'cuepad-pwa-v8-turntable'; // ←更新を反映させるためv2などに変更
 const ASSETS = [
   './',
   './index.html',

@@ -772,3 +772,104 @@ body {
 .btn-danger-sm { background: var(--active); color: #fff; border: none; border-radius: 8px; padding: 6px 10px; font-weight: 700; cursor: pointer; }
 .modal-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 6px; }
 .muted { color: var(--muted); font-size: 11px; margin: 0; }
+
+/* ===== DJ mode ===== */
+.btn-chip.on { background: var(--accent, #7c5cff); color: #fff; }
+.dj-card { max-width: 760px; width: 96vw; }
+.dj-display { width: 100%; height: 120px; border-radius: 10px; display: block; touch-action: none; }
+.dj-top-row { display: flex; align-items: center; gap: 10px; margin-top: 10px; flex-wrap: wrap; }
+.dj-on-btn.on { background: #ff5d7a; color: #fff; border-color: transparent; }
+.dj-bpm-box { display: flex; align-items: center; gap: 8px; margin-left: auto; }
+.dj-bpm-read { text-align: center; line-height: 1; }
+.dj-bpm-read span { font-size: 30px; font-weight: 800; font-variant-numeric: tabular-nums; }
+.dj-bpm-read small { display: block; font-size: 10px; opacity: .7; letter-spacing: .2em; }
+#dj-tap.hit { background: #ffd166; color: #222; }
+.dj-bpm-slider { width: 100%; accent-color: var(--accent, #7c5cff); }
+.dj-pads { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-top: 6px; }
+@media (max-width: 560px) { .dj-pads { grid-template-columns: 1fr; } }
+.dj-pad-head { display: flex; justify-content: space-between; font-size: 12px; font-weight: 700; margin-bottom: 6px; }
+.dj-pad-head span:last-child { color: var(--accent, #ffd166); font-variant-numeric: tabular-nums; }
+.dj-xy-pad { position: relative; height: 190px; border-radius: 12px; overflow: hidden; cursor: pointer;
+  touch-action: none; user-select: none; -webkit-user-select: none;
+  background: radial-gradient(circle at 50% 50%, rgba(124,92,255,.20), rgba(20,22,38,.9) 70%);
+  background-color: #141626; border: 1px solid rgba(255,255,255,.14); }
+.dj-xy-pad.glitch { background: radial-gradient(circle at 50% 50%, rgba(255,93,122,.18), rgba(20,22,38,.9) 70%); background-color: #141626; }
+.dj-xy-pad.active { border-color: #ff5d7a; box-shadow: 0 0 0 2px rgba(255,93,122,.45) inset; }
+.dj-xy-cross-h, .dj-xy-cross-v { position: absolute; background: rgba(255,255,255,.13); pointer-events: none; }
+.dj-xy-cross-h { left: 0; right: 0; top: 50%; height: 1px; }
+.dj-xy-cross-v { top: 0; bottom: 0; left: 50%; width: 1px; }
+.dj-xy-dot { position: absolute; width: 26px; height: 26px; margin: -13px 0 0 -13px; border-radius: 50%;
+  background: #ffd166; border: 2px solid #fff3; box-shadow: 0 0 14px rgba(255,209,102,.8); pointer-events: none; }
+.dj-xy-pad.glitch .dj-xy-dot { background: #ff5d7a; box-shadow: 0 0 14px rgba(255,93,122,.8); }
+.dj-xy-lab { position: absolute; font-size: 10px; opacity: .65; pointer-events: none; }
+.lab-l { left: 8px; bottom: 6px; } .lab-r { right: 8px; bottom: 6px; } .lab-t { top: 6px; left: 8px; }
+.dj-mode-row { margin-top: 10px; align-items: center; }
+.dj-mode-btn.on { background: var(--accent, #7c5cff); color: #fff; }
+
+/* ===== DJ decks ===== */
+.dj-card { max-width: 980px; }
+.dj-decks { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-top: 12px; }
+@media (max-width: 640px) { .dj-decks { grid-template-columns: 1fr; } }
+.dj-deck { border: 1px solid rgba(255,255,255,.13); border-radius: 12px; padding: 10px; background: rgba(255,255,255,.03); }
+.dj-deck-head { display: flex; justify-content: space-between; gap: 8px; font-weight: 800; margin-bottom: 8px; }
+.dj-now { font-weight: 600; font-size: 12px; opacity: .85; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.dj-list-tabs { display: flex; gap: 4px; flex-wrap: wrap; margin-bottom: 6px; }
+.dj-list-tab { font-size: 11px; padding: 4px 8px; border-radius: 999px; border: 1px solid rgba(255,255,255,.2); background: transparent; color: inherit; cursor: pointer; }
+.dj-list-tab.on { background: var(--accent, #7c5cff); color: #fff; }
+.dj-track-list { max-height: 148px; overflow-y: auto; display: flex; flex-direction: column; gap: 4px; }
+.dj-track { display: flex; align-items: center; gap: 8px; padding: 6px 8px; border-radius: 8px; background: rgba(255,255,255,.05); cursor: pointer; font-size: 12px; }
+.dj-track.loaded { outline: 2px solid #ffd166; }
+.dj-track-name { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.dj-track-meta { opacity: .75; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.dj-track-empty { font-size: 12px; opacity: .7; padding: 8px; }
+.dj-prog { height: 6px; border-radius: 3px; background: rgba(255,255,255,.12); margin: 8px 0; overflow: hidden; }
+.dj-prog-fill { height: 100%; width: 0%; background: #ffd166; }
+.dj-deck-ctrl { align-items: center; margin-top: 6px; flex-wrap: wrap; }
+.dj-time { font-variant-numeric: tabular-nums; font-size: 12px; opacity: .85; }
+.dj-xfade-wrap { display: flex; align-items: center; gap: 10px; margin: 14px 0 4px; font-weight: 700; font-size: 12px; }
+.dj-xfade-wrap input[type="range"] { flex: 1; accent-color: #ff5d7a; }
+.dj-minipads { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
+.dj-minipad { padding: 14px 6px; border-radius: 10px; border: 1px solid rgba(255,255,255,.18); background: rgba(255,255,255,.06); color: inherit; font-size: 12px; cursor: pointer; touch-action: manipulation; }
+.dj-minipad.on { background: #ffd166; color: #222; }
+.dj-minipad.empty { opacity: .45; }
+
+/* ===== DJ disc / scratch / sync ===== */
+.dj-disc { position: relative; width: min(62vw, 210px); height: auto; aspect-ratio: 1 / 1; margin: 4px auto 10px; border-radius: 50%; flex-shrink: 0;
+  cursor: grab; touch-action: none; user-select: none; -webkit-user-select: none;
+  background: repeating-radial-gradient(circle at 50% 50%, #17181f 0 2px, #1f2029 2px 4px);
+  border: 2px solid rgba(255,255,255,.16); box-shadow: 0 6px 18px rgba(0,0,0,.45), inset 0 0 0 6px rgba(255,255,255,.03); }
+.dj-disc.grabbing { cursor: grabbing; border-color: #ffd166; }
+.dj-disc-label { position: absolute; left: 50%; top: 50%; transform: translate(-50%,-50%); width: 42%; height: auto; aspect-ratio: 1 / 1;
+  border-radius: 50%; background: radial-gradient(circle, #ff5d7a, #c22e4a); color: #fff; font-size: 11px; font-weight: 800;
+  display: flex; flex-direction: column; align-items: center; justify-content: center; text-align: center; pointer-events: none; }
+.dj-disc-label small { font-size: 8px; font-weight: 600; opacity: .85; }
+.dj-disc-marker { position: absolute; left: 50%; top: 7px; width: 6px; height: 16px; margin-left: -3px; border-radius: 3px; background: #ffd166; pointer-events: none; }
+.dj-disc-groove { position: absolute; inset: 12px; border-radius: 50%; border: 1px solid rgba(255,255,255,.07); pointer-events: none; }
+.dj-sync-row { align-items: center; margin-top: 10px; font-size: 12px; font-weight: 700; }
+.dj-sync-btn.on { background: #2ea6ff; color: #fff; }
+.dj-rate { font-size: 12px; font-weight: 700; color: #2ea6ff; font-variant-numeric: tabular-nums; }
+
+/* ===== v8: turntable layout / fullscreen DJ modal / key lock ===== */
+#modal-dj { padding: 0; }
+#modal-dj .dj-card { width: 100vw; max-width: none; height: 100dvh; max-height: 100dvh; border-radius: 0; border: none; }
+#modal-dj:fullscreen .dj-card { height: 100%; max-height: 100%; }
+.dj-stage { display: grid; grid-template-columns: 1fr; gap: 12px; margin-top: 12px; align-items: start; }
+.dj-center { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.dj-center .io-block { margin-top: 10px; }
+.dj-pitch-btn.on { background: #7c5cff; color: #fff; }
+.dj-factor-lab { font-size: 11px; font-weight: 700; opacity: .8; }
+.dj-factor-btn.on { background: #2ea6ff; color: #fff; border-color: #2ea6ff; }
+#dj-beat-align { white-space: nowrap; }
+@media (orientation: landscape) {
+  .dj-stage { grid-template-columns: minmax(230px, 1fr) minmax(270px, 1.25fr) minmax(230px, 1fr); }
+  .dj-disc { width: min(52vh, 320px); }
+  .dj-track-list { max-height: 22vh; }
+  .dj-xy-pad { height: 150px; }
+}
+.dj-card.dj-wide .dj-stage, #modal-dj.dj-wide .dj-stage { grid-template-columns: minmax(230px, 1fr) minmax(270px, 1.25fr) minmax(230px, 1fr); }
+.dj-card.dj-wide .dj-disc, #modal-dj.dj-wide .dj-disc { width: min(52vh, 320px); }
+.dj-card.dj-wide .dj-track-list, #modal-dj.dj-wide .dj-track-list { max-height: 22vh; }
+@media (max-width: 640px) {
+  .dj-deck { padding: 8px; }
+  .dj-track-list { max-height: 120px; }
+}

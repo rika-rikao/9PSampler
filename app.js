@@ -24,8 +24,20 @@ function openDB() {
   });
 }
 
+// file:// やプライベートモード等で IndexedDB が使えない環境向けフォールバック。
+// meta は localStorage に、audio はメモリに逃がす（audio は再読込で消える旨を UI 表示）。
+let dbBroken = false;
+const memStore = { meta: new Map(), audio: new Map() };
+function lsGetMeta(key) {
+  try { const raw = localStorage.getItem('cuepad_fb_' + key); return raw ? JSON.parse(raw) : undefined; } catch { return undefined; }
+}
+function lsSetMeta(key, val) {
+  try { localStorage.setItem('cuepad_fb_' + key, JSON.stringify(val)); } catch {}
+}
 async function dbGet(store, key) {
-  const db = await openDB();
+  if (dbBroken) return store === 'meta' ? (lsGetMeta(key) ?? memStore.meta.get(key)) : memStore.audio.get(key);
+  let db;
+  try { db = await openDB(); } catch { dbBroken = true; return dbGet(store, key); }
   return new Promise((res, rej) => {
     const tx = db.transaction(store, 'readonly');
     const req = tx.objectStore(store).get(key);
@@ -35,7 +47,9 @@ async function dbGet(store, key) {
 }
 
 async function dbSet(store, key, val) {
-  const db = await openDB();
+  if (dbBroken) { if (store === 'meta') { lsSetMeta(key, val); memStore.meta.set(key, val); } else memStore.audio.set(key, val); return; }
+  let db;
+  try { db = await openDB(); } catch { dbBroken = true; return dbSet(store, key, val); }
   return new Promise((res, rej) => {
     const tx = db.transaction(store, 'readwrite');
     tx.objectStore(store).put(val, key);
@@ -45,7 +59,9 @@ async function dbSet(store, key, val) {
 }
 
 async function dbDel(store, key) {
-  const db = await openDB();
+  if (dbBroken) { (memStore[store] || memStore.audio).delete(key); if (store === 'meta') { try { localStorage.removeItem('cuepad_fb_' + key); } catch {} } return; }
+  let db;
+  try { db = await openDB(); } catch { dbBroken = true; return dbDel(store, key); }
   return new Promise((res, rej) => {
     const tx = db.transaction(store, 'readwrite');
     tx.objectStore(store).delete(key);
@@ -57,14 +73,15 @@ async function dbDel(store, key) {
 // ===== 2. アプリ状態管理 =====
 const TAB_COUNT = 5;
 const PAD_COUNT = 9;
-const DEFAULT_FX_ORDER = ['eq', 'comp', 'dist', 'crusher', 'pitch', 'space'];
+const DEFAULT_FX_ORDER = ['eq', 'comp', 'dist', 'crusher', 'pitch', 'space', 'binaural'];
 const FX_LABELS = {
   eq: 'EQ',
   comp: 'Comp',
   dist: 'Dist',
   crusher: 'BitCr',
   pitch: 'Pitch/Fm',
-  space: 'Del/Rev'
+  space: 'Del/Rev',
+  binaural: 'Binaural'
 };
 const REVERB_PRESETS = {
   small: { sec: 0.6, decay: 3.5 },
@@ -128,6 +145,17 @@ function createDefaultFx() {
     eqHigh: 0,
     compThresh: 0,
     compRatio: 1,
+    compKnee: 18,
+    compAttack: 0.01,
+    compRelease: 0.24,
+    compMakeup: 0,
+    eqLowMidFreq: 400,
+    eqLowMid: 0,
+    eqLowMidQ: 0.9,
+    eqHighMidFreq: 2500,
+    eqHighMid: 0,
+    eqHighMidQ: 0.9,
+    eqMidQ: 1.0,
     dist: 0,
     bitDepth: 16,
     bitRate: 1,
@@ -135,18 +163,270 @@ function createDefaultFx() {
     formant: 0,
     delayTime: 0.25,
     delayMix: 0,
+    delayFeedback: 0.35,
+    delayDamping: 6500,
     reverbSize: 'medium',
-    reverbMix: 0
+    reverbMix: 0,
+    reverbPredelay: 0.02,
+    reverbDamping: 0.55,
+    // --- Binaural (v2) ---
+    binEnabled: true,
+    binMode: 'hrtf',      // 'off' | 'hrtf' | 'hrir' | 'crossfeed'
+    binAzimuth: 0,        // deg, -180..180 (0=front, +=right)
+    binElevation: 0,      // deg, -40..60
+    binDistance: 1.2,     // m, 0.25..8
+    binRoom: 0.25,        // early-reflection / room amount 0..1 (hrir mode)
+    binCrossfeed: 0.35,   // crossfeed amount 0..1
+    binOrbit: 0,          // deg/sec auto-orbit, 0=off, -60..60
+    binHeadScale: 1.0     // ITD scaling 0.85..1.15 (ear spacing personalisation)
   };
+}
+
+// ===== DJ mode: state + pure mapping helpers =====
+const DJ_DIVISIONS = [
+  { label: '1/1', beats: 1 }, { label: '1/2', beats: 0.5 }, { label: '1/4', beats: 0.25 },
+  { label: '1/8', beats: 0.125 }, { label: '1/16', beats: 0.0625 }
+];
+const DJ_DELAY_DIVS = [
+  { label: '1/2', beats: 2 }, { label: '1/4', beats: 1 }, { label: '1/4.', beats: 1.5 },
+  { label: '1/8', beats: 0.5 }, { label: '1/8.', beats: 0.75 }, { label: '1/16', beats: 0.25 }
+];
+function createDefaultDj() {
+  return {
+    enabled: false,
+    bpm: 128,
+    filterX: 0,          // -1 (HP) .. 0 (open) .. +1 (LP)
+    filterY: 0.25,       // resonance 0..1
+    filterHold: false,   // false = spring back to centre on release
+    glitchMode: 1,       // 1 repeat / 2 reverse / 3 gate
+    glitchDiv: 2,        // index into DJ_DIVISIONS (1/4 beat)
+    glitchMix: 0.85,
+    glitchHold: false,
+    quantize: true,
+    delaySync: true,
+    delayDiv: 3,         // index into DJ_DELAY_DIVS (1/8)
+    delayTime: 0.375,
+    delayFeedback: 0.38,
+    delayMix: 0.0,
+    deck1Tab: 0,
+    deck2Tab: 0,
+    xfade: 0,            // -1 = DISC1 only .. 0 = equal .. +1 = DISC2 only
+    syncTarget: 'master', // 'master' (設定BPM) | 'disc1' | 'disc2'
+    syncDeck1: false,
+    syncDeck2: false,
+    pitchMode1: 'vinyl', // 'vinyl' (pitch follows rate) | 'key' (key lock)
+    pitchMode2: 'vinyl',
+    syncFactor1: 1,      // 0.5 | 1 | 2 (extra multiplier while BPM-synced)
+    syncFactor2: 1
+  };
+}
+// Tempo-sync rate computation (pure).
+// Example: track1 bpm=120, track2 bpm=100, target='disc1', syncDeck2=true
+//   -> rates [1, 120/100 = 1.2]  (disc2 plays 6/5 faster to match disc1)
+// The target deck itself is the reference (rate 1); syncing to 'master'
+// uses the global DJ bpm. Missing bpm -> rate 1 (no sync possible).
+function djComputeRates(o) {
+  const t1 = Number(o.t1Bpm) || 0, t2 = Number(o.t2Bpm) || 0;
+  const master = Number(o.masterBpm) || 0;
+  let target = 0;
+  if (o.target === 'disc1') target = t1;
+  else if (o.target === 'disc2') target = t2;
+  else target = master;
+  const fac = (v) => [0.5, 1, 2].includes(Number(v)) ? Number(v) : 1;
+  // v8: per-deck factor (x0.5 / x1 / x2) multiplies the synced rate. The
+  // final clamp is widened to 0.25..4 so x2 stays meaningful (with factor 1
+  // the classic range 0.5..2 covers almost everything anyway).
+  const rate = (syncOn, bpm, isTargetDeck, factor) =>
+    (syncOn && !isTargetDeck && target > 0 && bpm > 0)
+      ? Math.min(4, Math.max(0.25, (target / bpm) * fac(factor))) : 1;
+  return [
+    rate(!!o.sync1, t1, o.target === 'disc1', o.factor1),
+    rate(!!o.sync2, t2, o.target === 'disc2', o.factor2)
+  ];
+}
+// Beat phase (0..1) of an absolute playback position for a given bpm.
+function djBeatPhaseOf(posSec, bpm) {
+  const b = Number(bpm) || 0;
+  if (b <= 0) return 0;
+  const beats = (Number(posSec) || 0) / (60 / b);
+  return ((beats % 1) + 1) % 1;
+}
+// Beat align (頭合わせ): returns the target position whose beat phase
+// matches the reference deck's phase, choosing the nearest equivalent
+// position (shift within +/-0.5 beat of the target), clamped to >= 0.
+// Missing bpm on either side -> target position unchanged.
+function djAlignPosition(refPos, refBpm, tgtPos, tgtBpm) {
+  const rb = Number(refBpm) || 0, tb = Number(tgtBpm) || 0;
+  const tp = Number(tgtPos) || 0;
+  if (rb <= 0 || tb <= 0) return Math.max(0, tp);
+  const beatT = 60 / tb;
+  let diff = djBeatPhaseOf(refPos, rb) - djBeatPhaseOf(tp, tb); // in target beats
+  diff = ((diff + 0.5) % 1 + 1) % 1 - 0.5; // wrap to [-0.5, 0.5)
+  let aligned = tp + diff * beatT;
+  while (aligned < 0) aligned += beatT; // keep phase, stay >= 0
+  return aligned;
+}
+function createDefaultDjTabs() {
+  return Array.from({ length: 5 }, (_, i) => ({ name: `List ${i + 1}`, tracks: [] }));
+}
+function createDefaultDjLib() {
+  // v8: playlists are separated per disc (5 tabs each).
+  return { disc1: { tabs: createDefaultDjTabs() }, disc2: { tabs: createDefaultDjTabs() } };
+}
+function normalizeDjTabs(srcTabs) {
+  const def = createDefaultDjTabs();
+  if (!Array.isArray(srcTabs)) return def;
+  return def.map((d, i) => {
+    const t = srcTabs[i];
+    if (!t) return d;
+    return {
+      name: typeof t.name === 'string' && t.name ? t.name : d.name,
+      tracks: Array.isArray(t.tracks) ? t.tracks.filter((tr) => tr && tr.id).map((tr) => ({
+        id: String(tr.id),
+        name: String(tr.name || 'track'),
+        duration: Number(tr.duration) || 0,
+        bpm: Number(tr.bpm) || 0,
+        loopA: Number(tr.loopA) || 0,
+        loopB: Number(tr.loopB) || 0
+      })) : []
+    };
+  });
+}
+function normalizeDjLib(lib) {
+  // v8 shape: { disc1: {tabs:[5]}, disc2: {tabs:[5]} }.
+  // Migration: a v7-or-earlier shared { tabs:[5] } library is copied into
+  // BOTH discs (independently), so no existing track disappears from
+  // either deck. Audio storage keys ('dj_' + track id) are unchanged.
+  if (lib && (lib.disc1 || lib.disc2)) {
+    return {
+      disc1: { tabs: normalizeDjTabs(lib.disc1 && lib.disc1.tabs) },
+      disc2: { tabs: normalizeDjTabs(lib.disc2 && lib.disc2.tabs) }
+    };
+  }
+  if (lib && Array.isArray(lib.tabs)) {
+    return {
+      disc1: { tabs: normalizeDjTabs(lib.tabs) },
+      disc2: { tabs: normalizeDjTabs(lib.tabs) }
+    };
+  }
+  return createDefaultDjLib();
+}
+// Equal-power crossfader gains for DISC1 / DISC2 dominance.
+function djXfadeGains(x) {
+  const c = Math.min(1, Math.max(-1, Number(x) || 0));
+  const ang = (c + 1) * Math.PI / 4;
+  return [Math.cos(ang), Math.sin(ang)];
+}
+// --- BPM estimation (pure: mono samples in, bpm out) ---
+// Onset envelope (bass-weighted energy flux) -> autocorrelation over the
+// 50..200 BPM lag range, biased normalisation + mild 120 BPM preference to
+// suppress octave errors. Returns { bpm, confidence } (bpm rounded to 0.1).
+function estimateBpmFromMono(samples, sampleRate) {
+  const targetSr = 11025;
+  const ds = Math.max(1, Math.round(sampleRate / targetSr));
+  const sr = sampleRate / ds;
+  const n = Math.floor(samples.length / ds);
+  if (n < sr * 8) return { bpm: 0, confidence: 0 };
+  // downsample with a one-pole lowpass first (kick/bass drives the beat)
+  const mono = new Float32Array(n);
+  let lp = 0;
+  for (let i = 0; i < n; i++) {
+    let acc = 0;
+    for (let k = 0; k < ds; k++) acc += samples[i * ds + k] || 0;
+    lp += 0.22 * (acc / ds - lp);
+    mono[i] = lp;
+  }
+  // onset envelope: positive energy flux, hop 128 (~11.6 ms)
+  const hop = 128, frame = 512;
+  const envLen = Math.floor((n - frame) / hop);
+  if (envLen < 200) return { bpm: 0, confidence: 0 };
+  const env = new Float32Array(envLen);
+  let prevE = 0;
+  for (let f = 0; f < envLen; f++) {
+    let e = 0;
+    const base = f * hop;
+    for (let i = 0; i < frame; i += 4) { const v = mono[base + i]; e += v * v; }
+    env[f] = Math.max(0, e - prevE);
+    prevE = e;
+  }
+  let mean = 0; for (const v of env) mean += v;
+  mean /= envLen;
+  for (let i = 0; i < envLen; i++) env[i] -= mean;
+  const envRate = sr / hop;
+  const minLag = Math.floor(envRate * 60 / 200);
+  const maxLag = Math.ceil(envRate * 60 / 50);
+  let bestLag = 0, bestScore = -Infinity;
+  const scores = new Float32Array(maxLag + 1);
+  for (let lag = minLag; lag <= maxLag; lag++) {
+    let acc = 0;
+    for (let i = 0; i + lag < envLen; i++) acc += env[i] * env[i + lag];
+    acc /= envLen; // biased: longer lags decay -> fundamental preferred
+    const bpm = 60 * envRate / lag;
+    const pref = 1 - 0.18 * Math.abs(Math.log2(bpm / 120));
+    scores[lag] = acc * pref;
+    if (scores[lag] > bestScore) { bestScore = scores[lag]; bestLag = lag; }
+  }
+  if (!bestLag) return { bpm: 0, confidence: 0 };
+  // octave guard: a lag near half/double within 92% of best and closer to
+  // the musical centre wins (typical estimator failure mode)
+  for (const cand of [Math.round(bestLag / 2), bestLag * 2]) {
+    if (cand >= minLag && cand <= maxLag && scores[cand] >= bestScore * 0.92) {
+      const bBpm = 60 * envRate / bestLag, cBpm = 60 * envRate / cand;
+      if (Math.abs(Math.log2(cBpm / 120)) < Math.abs(Math.log2(bBpm / 120))) bestLag = cand;
+    }
+  }
+  // confidence: peak vs mean absolute score
+  let absMean = 0; for (let lag = minLag; lag <= maxLag; lag++) absMean += Math.abs(scores[lag]);
+  absMean /= (maxLag - minLag + 1);
+  const conf = Math.min(1, Math.max(0, (Math.abs(scores[bestLag]) - absMean) / (Math.abs(scores[bestLag]) + absMean + 1e-12)));
+  return { bpm: Math.round(600 * envRate / bestLag) / 10, confidence: Math.round(conf * 100) / 100 };
+}
+function normalizeDj(dj) {
+  const merged = Object.assign(createDefaultDj(), dj || {});
+  merged.bpm = Math.min(220, Math.max(50, Number(merged.bpm) || 128));
+  merged.glitchDiv = Math.min(DJ_DIVISIONS.length - 1, Math.max(0, merged.glitchDiv | 0));
+  merged.delayDiv = Math.min(DJ_DELAY_DIVS.length - 1, Math.max(0, merged.delayDiv | 0));
+  if (![1, 2, 3].includes(merged.glitchMode)) merged.glitchMode = 1;
+  if (!['master', 'disc1', 'disc2'].includes(merged.syncTarget)) merged.syncTarget = 'master';
+  merged.syncDeck1 = !!merged.syncDeck1;
+  merged.syncDeck2 = !!merged.syncDeck2;
+  if (!['vinyl', 'key'].includes(merged.pitchMode1)) merged.pitchMode1 = 'vinyl';
+  if (!['vinyl', 'key'].includes(merged.pitchMode2)) merged.pitchMode2 = 'vinyl';
+  merged.syncFactor1 = [0.5, 1, 2].includes(Number(merged.syncFactor1)) ? Number(merged.syncFactor1) : 1;
+  merged.syncFactor2 = [0.5, 1, 2].includes(Number(merged.syncFactor2)) ? Number(merged.syncFactor2) : 1;
+  merged.deck1Tab = Math.min(4, Math.max(0, merged.deck1Tab | 0));
+  merged.deck2Tab = Math.min(4, Math.max(0, merged.deck2Tab | 0));
+  return merged;
+}
+// One-knob DJ filter mapping. x: -1..1 (left=HP sweep, right=LP sweep),
+// y: 0..1 resonance. Returns frequencies for the HP and LP pairs + Q.
+function djFilterMapping(x, y) {
+  const q = 0.7 + (y * y) * 11.3;
+  const ax = Math.abs(x);
+  if (ax <= 0.02) return { lpFreq: 18500, hpFreq: 18, q: 0.7, active: false };
+  if (x > 0) return { lpFreq: 18500 * Math.pow(55 / 18500, ax), hpFreq: 18, q, active: true };
+  return { lpFreq: 18500, hpFreq: 18 * Math.pow(6500 / 18, ax), q, active: true };
+}
+function djSliceSeconds(bpm, divIdx) {
+  return (60 / bpm) * DJ_DIVISIONS[divIdx].beats;
+}
+function djDelaySeconds(bpm, divIdx) {
+  return (60 / bpm) * DJ_DELAY_DIVS[divIdx].beats;
 }
 
 function normalizeFx(fx) {
   const def = createDefaultFx();
   const merged = Object.assign(def, fx || {});
-  if (!Array.isArray(merged.order) || merged.order.length !== DEFAULT_FX_ORDER.length) {
+  // v1 -> v2 migration: keep the user's existing order, append blocks that
+  // did not exist in v1 (e.g. 'binaural') instead of resetting the order.
+  if (!Array.isArray(merged.order) || merged.order.length === 0) {
     merged.order = [...DEFAULT_FX_ORDER];
+  } else {
+    merged.order = merged.order.filter((k) => DEFAULT_FX_ORDER.includes(k));
+    for (const k of DEFAULT_FX_ORDER) if (!merged.order.includes(k)) merged.order.push(k);
   }
   if (!REVERB_PRESETS[merged.reverbSize]) merged.reverbSize = 'medium';
+  if (!['off', 'hrtf', 'hrir', 'crossfeed'].includes(merged.binMode)) merged.binMode = 'hrtf';
   return merged;
 }
 
@@ -169,6 +449,8 @@ function createDefaultState() {
     cloudProvider: 'r2',
     cloudUrl: '',
     micFx: createDefaultFx(),
+    dj: createDefaultDj(),
+    djLib: createDefaultDjLib(),
     tabs: Array.from({ length: TAB_COUNT }, (_, t) => ({
       name: `Set ${t + 1}`,
       pads: Array.from({ length: PAD_COUNT }, (_, p) => ({
@@ -231,6 +513,7 @@ let audioCtx = null;
 let workletLoaded = false;
 let samplerBus = null;
 let samplerMasterGain = null;
+let masterLimiter = null;
 let localMonitorGain = null;
 let broadcastBus = null;
 let pipStreamDest = null;
@@ -258,9 +541,9 @@ class CuePadCrusherProcessor extends AudioWorkletProcessor {
   }
   constructor() {
     super();
-    this.holdCounter = 0;
-    this.holdL = 0;
-    this.holdR = 0;
+    this.phase = 0;
+    this.accL = 0; this.accR = 0; this.accN = 0;
+    this.holdL = 0; this.holdR = 0;
   }
   process(inputs, outputs, parameters) {
     const input = inputs[0], output = outputs[0];
@@ -270,13 +553,18 @@ class CuePadCrusherProcessor extends AudioWorkletProcessor {
     const bits = parameters.bitDepth[0];
     const down = Math.max(1, Math.round(parameters.downsample[0]));
     const step = Math.pow(0.5, bits - 1);
-
+    // v2: average (boxcar) over the hold period before quantising.
+    // v1 sampled a single instant -> strong aliasing / imaging.
+    // Averaging is a crude but effective anti-alias pre-filter.
     for (let i = 0; i < inL.length; i++) {
-      if (this.holdCounter % down === 0) {
-        this.holdL = bits < 16 ? Math.round(inL[i] / step) * step : inL[i];
-        this.holdR = bits < 16 ? Math.round(inR[i] / step) * step : inR[i];
+      this.accL += inL[i]; this.accR += inR[i]; this.accN++;
+      this.phase++;
+      if (this.phase >= down) {
+        const mL = this.accL / this.accN, mR = this.accR / this.accN;
+        this.holdL = bits < 16 ? Math.round(mL / step) * step : mL;
+        this.holdR = bits < 16 ? Math.round(mR / step) * step : mR;
+        this.phase = 0; this.accL = 0; this.accR = 0; this.accN = 0;
       }
-      this.holdCounter++;
       outL[i] = this.holdL;
       if (outR !== outL) outR[i] = this.holdR;
     }
@@ -286,42 +574,56 @@ class CuePadCrusherProcessor extends AudioWorkletProcessor {
 
 class CuePadPitchProcessor extends AudioWorkletProcessor {
   static get parameterDescriptors() {
-    return [{ name: 'pitchSemis', defaultValue: 0, minValue: -12, maxValue: 12 }];
+    return [{ name: 'pitchSemis', defaultValue: 0, minValue: -12, maxValue: 12,
+              automationRate: 'a-rate' }];
   }
   constructor() {
     super();
-    this.bufSize = 4096;
+    // v2: 16384 ring (was 4096) so a 2048 grain + latency fits at 44.1k too,
+    // linear interpolation on reads (v1 used integer index -> zipper/alias),
+    // per-sample smoothing of the pitch parameter (v1 jumped per block).
+    this.bufSize = 16384;
     this.ringL = new Float32Array(this.bufSize);
     this.ringR = new Float32Array(this.bufSize);
     this.writeIdx = 0;
     this.grainPhase = 0;
+    this.smoothRatio = 1.0;
+  }
+  readAt(buf, pos) {
+    const n = this.bufSize;
+    const i0 = Math.floor(pos);
+    const frac = pos - i0;
+    const a = buf[((i0 % n) + n) % n];
+    const b = buf[(((i0 + 1) % n) + n) % n];
+    return a + (b - a) * frac;
   }
   process(inputs, outputs, parameters) {
     const input = inputs[0], output = outputs[0];
     if (!input || input.length === 0) return true;
     const inL = input[0], inR = input[1] || input[0];
     const outL = output[0], outR = output[1] || output[0];
-    const semis = parameters.pitchSemis[0];
-    const pitchRatio = Math.pow(2, semis / 12);
-    const grainLen = 1024;
-
+    const semisArr = parameters.pitchSemis;
+    const grainLen = 2048;
     for (let i = 0; i < inL.length; i++) {
       this.ringL[this.writeIdx] = inL[i];
       this.ringR[this.writeIdx] = inR[i];
+      const semis = semisArr.length > 1 ? semisArr[i] : semisArr[0];
+      const target = Math.pow(2, semis / 12);
+      this.smoothRatio += (target - this.smoothRatio) * 0.002;
       if (Math.abs(semis) < 0.01) {
         outL[i] = inL[i];
         if (outR !== outL) outR[i] = inR[i];
       } else {
-        const readSpeed = pitchRatio - 1.0;
+        const readSpeed = this.smoothRatio - 1.0;
         this.grainPhase = (this.grainPhase + readSpeed / grainLen + 1.0) % 1.0;
         const p1 = this.grainPhase;
         const p2 = (this.grainPhase + 0.5) % 1.0;
-        const idx1 = (this.writeIdx - Math.floor(p1 * grainLen) + this.bufSize) % this.bufSize;
-        const idx2 = (this.writeIdx - Math.floor(p2 * grainLen) + this.bufSize) % this.bufSize;
         const w1 = 0.5 - 0.5 * Math.cos(2 * Math.PI * p1);
         const w2 = 0.5 - 0.5 * Math.cos(2 * Math.PI * p2);
-        outL[i] = this.ringL[idx1] * w1 + this.ringL[idx2] * w2;
-        if (outR !== outL) outR[i] = this.ringR[idx1] * w1 + this.ringR[idx2] * w2;
+        const pos1 = this.writeIdx - p1 * grainLen;
+        const pos2 = this.writeIdx - p2 * grainLen;
+        outL[i] = this.readAt(this.ringL, pos1) * w1 + this.readAt(this.ringL, pos2) * w2;
+        if (outR !== outL) outR[i] = this.readAt(this.ringR, pos1) * w1 + this.readAt(this.ringR, pos2) * w2;
       }
       this.writeIdx = (this.writeIdx + 1) % this.bufSize;
     }
@@ -329,38 +631,291 @@ class CuePadPitchProcessor extends AudioWorkletProcessor {
   }
 }
 
+class CuePadGlitchProcessor extends AudioWorkletProcessor {
+  static get parameterDescriptors() {
+    return [
+      { name: 'active', defaultValue: 0, minValue: 0, maxValue: 1 },
+      { name: 'mode', defaultValue: 1, minValue: 1, maxValue: 3 },
+      { name: 'sliceLen', defaultValue: 12000, minValue: 128, maxValue: 96000 },
+      { name: 'mix', defaultValue: 0.85, minValue: 0, maxValue: 1 },
+      { name: 'gateDepth', defaultValue: 0.92, minValue: 0, maxValue: 1 }
+    ];
+  }
+  constructor() {
+    super();
+    this.bufSize = Math.floor(sampleRate * 2);
+    this.ringL = new Float32Array(this.bufSize);
+    this.ringR = new Float32Array(this.bufSize);
+    this.write = 0;
+    this.count = 0;
+    this.wet = 0;
+    this.wasOn = false;
+    this.repStart = 0;
+    this.repPos = 0;
+    this.revBase = 0;
+    this.revPhase = 0;
+    this.gateEnv = 1;
+  }
+  readAt(buf, idx) {
+    const n = this.bufSize;
+    return buf[((idx % n) + n) % n];
+  }
+  process(inputs, outputs, parameters) {
+    const input = inputs[0], output = outputs[0];
+    if (!input || input.length === 0) return true;
+    const inL = input[0], inR = input[1] || input[0];
+    const outL = output[0], outR = output[1] || output[0];
+    const actArr = parameters.active;
+    const mode = Math.round(parameters.mode[0]);
+    const mix = parameters.mix[0];
+    const depth = parameters.gateDepth[0];
+    for (let i = 0; i < inL.length; i++) {
+      const xL = inL[i], xR = inR[i];
+      this.ringL[this.write] = xL;
+      this.ringR[this.write] = xR;
+      const sliceLen = Math.max(128, Math.round(parameters.sliceLen.length > 1 ? parameters.sliceLen[i] : parameters.sliceLen[0]));
+      const on = (actArr.length > 1 ? actArr[i] : actArr[0]) > 0.5;
+      // activation ramp ~4 ms: fast enough to feel instant, no click
+      const target = on ? mix : 0;
+      this.wet += (target - this.wet) * 0.006;
+      if (on && !this.wasOn) {
+        this.repStart = this.write - sliceLen;
+        this.repPos = 0;
+        this.revPhase = 0;
+        this.revBase = this.write - sliceLen;
+      }
+      this.wasOn = on;
+      let wL = xL, wR = xR;
+      if (mode === 1) {
+        // BEAT REPEAT: loop the slice captured at activation
+        const pos = this.repStart + this.repPos;
+        wL = this.readAt(this.ringL, pos);
+        wR = this.readAt(this.ringR, pos);
+        // 32-sample crossfade at the loop seam to hide the click
+        const fadeN = 32;
+        if (this.repPos >= sliceLen - fadeN) {
+          const f = (this.repPos - (sliceLen - fadeN)) / fadeN;
+          wL = wL * (1 - f) + this.readAt(this.ringL, this.repStart) * f;
+          wR = wR * (1 - f) + this.readAt(this.ringR, this.repStart) * f;
+        }
+        this.repPos = (this.repPos + 1) % sliceLen;
+      } else if (mode === 2) {
+        // REVERSE: play each completed slice backwards
+        if (this.revPhase >= sliceLen) {
+          this.revPhase = 0;
+          this.revBase = this.write - sliceLen;
+        }
+        const pos = this.revBase + (sliceLen - 1 - this.revPhase);
+        wL = this.readAt(this.ringL, pos);
+        wR = this.readAt(this.ringR, pos);
+        this.revPhase++;
+      } else {
+        // GATE: rhythmic chop, 50% duty, ~1 ms envelope smoothing
+        const phase = this.count % sliceLen;
+        const gTarget = phase < sliceLen * 0.5 ? 1 : 1 - depth;
+        this.gateEnv += (gTarget - this.gateEnv) * 0.045;
+        wL = xL * this.gateEnv;
+        wR = xR * this.gateEnv;
+      }
+      outL[i] = xL * (1 - this.wet) + wL * this.wet;
+      if (outR !== outL) outR[i] = xR * (1 - this.wet) + wR * this.wet;
+      this.write = (this.write + 1) % this.bufSize;
+      this.count++;
+    }
+    return true;
+  }
+}
+
+class CuePadScratchProcessor extends AudioWorkletProcessor {
+  static get parameterDescriptors() {
+    return [
+      { name: 'rate', defaultValue: 1, minValue: -4, maxValue: 4 },
+      { name: 'playing', defaultValue: 0, minValue: 0, maxValue: 1 }
+    ];
+  }
+  constructor() {
+    super();
+    this.left = null; this.right = null; this.len = 0;
+    this.pos = 0;
+    this.loopOn = false; this.loopStart = 0; this.loopEnd = 0;
+    this.reportCounter = 0;
+    this.port.onmessage = (e) => {
+      const d = e.data || {};
+      if (d.type === 'buffer') {
+        this.left = d.left; this.right = d.right || d.left;
+        this.len = this.left ? this.left.length : 0;
+        this.pos = 0;
+      } else if (d.type === 'seek') {
+        this.pos = Math.max(0, Math.min(this.len - 1, d.pos || 0));
+      } else if (d.type === 'loop') {
+        this.loopOn = !!d.on; this.loopStart = d.start || 0; this.loopEnd = d.end || 0;
+      }
+    };
+  }
+  readAt(buf, pos) {
+    const i0 = Math.floor(pos);
+    const frac = pos - i0;
+    const a = buf[Math.max(0, Math.min(this.len - 1, i0))];
+    const b = buf[Math.max(0, Math.min(this.len - 1, i0 + 1))];
+    return a + (b - a) * frac;
+  }
+  process(inputs, outputs, parameters) {
+    const output = outputs[0];
+    if (!output || output.length === 0) return true;
+    const outL = output[0], outR = output[1] || output[0];
+    const rateArr = parameters.rate;
+    const playing = parameters.playing[0] > 0.5;
+    for (let i = 0; i < outL.length; i++) {
+      if (!playing || !this.left || this.len < 2) { outL[i] = 0; if (outR !== outL) outR[i] = 0; continue; }
+      const rate = rateArr.length > 1 ? rateArr[i] : rateArr[0];
+      outL[i] = this.readAt(this.left, this.pos);
+      if (outR !== outL) outR[i] = this.readAt(this.right, this.pos);
+      this.pos += rate;
+      if (this.loopOn && this.loopEnd > this.loopStart + 16) {
+        if (rate >= 0 && this.pos >= this.loopEnd) {
+          this.pos = this.loopStart + (this.pos - this.loopEnd) % (this.loopEnd - this.loopStart);
+        } else if (rate < 0 && this.pos < this.loopStart) {
+          this.pos = this.loopEnd - (this.loopStart - this.pos) % (this.loopEnd - this.loopStart);
+        }
+      }
+      if (this.pos >= this.len - 1) this.pos = this.len - 1;
+      if (this.pos < 0) this.pos = 0;
+    }
+    this.reportCounter += outL.length;
+    if (this.reportCounter >= 512) {
+      this.reportCounter = 0;
+      this.port.postMessage({ type: 'pos', pos: this.pos });
+    }
+    return true;
+  }
+}
+
 registerProcessor('cuepad-crusher', CuePadCrusherProcessor);
 registerProcessor('cuepad-pitch', CuePadPitchProcessor);
+registerProcessor('cuepad-glitch', CuePadGlitchProcessor);
+registerProcessor('cuepad-scratch', CuePadScratchProcessor);
 `;
 
+const _distCurveCache = new Map();
 function makeDistortionCurve(amount) {
-  const n = 256;
+  // v2: 4096 points (was 256 -> audible stair-stepping on gentle drive),
+  // normalised tanh soft-clip with loudness compensation, cached per
+  // quantised amount (v1 re-allocated a curve on every parameter change).
+  const key = Math.round((Number(amount) || 0) * 2);
+  if (_distCurveCache.has(key)) return _distCurveCache.get(key);
+  const n = 4096;
   const curve = new Float32Array(n);
-  if (amount <= 0) {
+  const amt = key / 2;
+  if (amt <= 0) {
     for (let i = 0; i < n; i++) curve[i] = (i * 2) / n - 1;
-    return curve;
+  } else {
+    const drive = 1 + amt * 0.09;              // 0..100 -> drive 1..10
+    const norm = 1 / Math.tanh(drive);         // keep peak ~unity
+    const comp = 1 / Math.sqrt(drive);         // loudness compensation
+    for (let i = 0; i < n; i++) {
+      const x = (i * 2) / n - 1;
+      curve[i] = Math.tanh(drive * x) * norm * (0.35 + 0.65 * comp);
+    }
   }
-  const k = amount * 2.5;
-  for (let i = 0; i < n; i++) {
-    const x = (i * 2) / n - 1;
-    curve[i] = ((3 + k) * x * 20 * (Math.PI / 180)) / (Math.PI + k * Math.abs(x));
-  }
+  if (_distCurveCache.size > 64) _distCurveCache.clear();
+  _distCurveCache.set(key, curve);
   return curve;
 }
 
-function getReverbBuffer(sizeKey = 'medium') {
-  if (reverbBufferCache.has(sizeKey)) return reverbBufferCache.get(sizeKey);
+function getReverbBuffer(sizeKey = 'medium', damping = 0.55, predelaySec = 0.02) {
+  // v2 cache key includes damping/predelay buckets so slider moves don't
+  // silently reuse a stale IR.
+  const cacheKey = `${sizeKey}|${Math.round(damping * 10)}|${Math.round(predelaySec * 50)}`;
+  if (reverbBufferCache.has(cacheKey)) return reverbBufferCache.get(cacheKey);
   const preset = REVERB_PRESETS[sizeKey] || REVERB_PRESETS.medium;
-  const len = Math.floor(audioCtx.sampleRate * preset.sec);
-  const impulse = audioCtx.createBuffer(2, len, audioCtx.sampleRate);
+  const sr = audioCtx.sampleRate;
+  const len = Math.floor(sr * preset.sec);
+  const impulse = audioCtx.createBuffer(2, len, sr);
+  const pre = Math.floor(sr * Math.min(0.25, Math.max(0, predelaySec)));
+  // Early reflections: sparse taps in the first 80 ms (v1 had none, so the
+  // tail sounded detached from the source / no sense of room size).
+  const erTaps = [0.011, 0.019, 0.027, 0.038, 0.052, 0.067, 0.079];
   for (let ch = 0; ch < 2; ch++) {
     const data = impulse.getChannelData(ch);
+    // Frequency-dependent decay: a one-pole lowpass whose coefficient opens
+    // less as time passes -> highs die first, lows linger (real rooms).
+    // v1 was raw white noise * envelope: unnaturally bright, metallic tail.
+    let lp = 0;
+    const damp = Math.min(0.95, Math.max(0.05, damping));
+    const base = Math.max(0.12, 1.05 - damp * 0.8); // higher damping = darker overall
     for (let i = 0; i < len; i++) {
-      data[i] = (Math.random() * 2 - 1) * Math.pow(1 - i / len, preset.decay);
+      if (i < pre) { data[i] = 0; continue; }
+      const t = (i - pre) / Math.max(1, len - pre);
+      // alpha (lowpass openness) starts bright and closes over time:
+      // early ~0.5*base, late ~0.05*base -> highs decay faster than lows.
+      const alpha = (0.05 + 0.45 * Math.pow(1 - t, 1.5)) * base;
+      const white = Math.random() * 2 - 1;
+      lp += alpha * (white - lp);
+      data[i] = lp * Math.pow(1 - t, preset.decay) * 3.2;
     }
+    for (let k = 0; k < erTaps.length; k++) {
+      const idx = pre + Math.floor(sr * erTaps[k] * (ch === 0 ? 1 : 0.93));
+      if (idx < len) data[idx] += (k % 2 === 0 ? 1 : -0.7) * 0.5 * Math.pow(0.72, k);
+    }
+    // Normalise peak to avoid clipping the convolver on dense material.
+    let peak = 0; for (let i = 0; i < len; i++) peak = Math.max(peak, Math.abs(data[i]));
+    if (peak > 0.89) { const g = 0.89 / peak; for (let i = 0; i < len; i++) data[i] *= g; }
   }
-  reverbBufferCache.set(sizeKey, impulse);
+  reverbBufferCache.set(cacheKey, impulse);
   return impulse;
+}
+
+// ---------- Synthetic HRIR (for binaural 'hrir' mode) ----------
+// No external dataset needed: Woodworth ITD + ILD + a short damped pinna
+// comb. Buckets of 15 degrees keep regeneration cheap; buffers are cached.
+// For higher fidelity, load a real SOFA/measured HRIR set later -- the
+// convolver pair in the chain does not care where the buffer came from.
+const _hrirCache = new Map();
+function getHrirBuffer(azDeg, elDeg, headScale = 1.0, room = 0.25) {
+  const azB = Math.round(azDeg / 15) * 15;
+  const elB = Math.round(elDeg / 15) * 15;
+  const key = `${azB}|${elB}|${headScale.toFixed(2)}|${Math.round(room * 10)}`;
+  if (_hrirCache.has(key)) return _hrirCache.get(key);
+  const sr = audioCtx.sampleRate;
+  const len = Math.floor(sr * 0.024); // 24 ms HRIR
+  const buf = audioCtx.createBuffer(2, len, sr);
+  const az = azB * Math.PI / 180, el = elB * Math.PI / 180;
+  const headR = 0.0875 * headScale;               // m
+  // Woodworth: ITD = r/c * (theta + sin theta) for the far ear
+  const itd = (headR / 343) * (Math.abs(az) + Math.sin(Math.abs(az))) * Math.cos(el);
+  const itdSamp = Math.round(itd * sr);
+  const ildDb = 12 * Math.sin(az) * Math.cos(el); // simple head-shadow ILD
+  for (let ch = 0; ch < 2; ch++) {
+    const d = buf.getChannelData(ch);
+    const isRight = ch === 1;
+    const far = (az > 0 && !isRight) || (az < 0 && isRight);
+    const delay = far ? itdSamp : 0;
+    const gainDb = far ? -Math.abs(ildDb) * 0.55 : Math.abs(ildDb) * 0.2;
+    const g = Math.pow(10, gainDb / 20);
+    // direct pulse smeared by a 6-tap lowpass (head/torso filtering),
+    // plus 2 damped room reflections scaled by `room`.
+    const taps = [1, 0.72, 0.48, 0.3, 0.17, 0.08];
+    for (let k = 0; k < taps.length; k++) if (delay + k < len) d[delay + k] += g * taps[k] * (far ? 0.82 : 1);
+    const r1 = delay + Math.floor(sr * 0.006), r2 = delay + Math.floor(sr * 0.013);
+    if (r1 < len) d[r1] += g * 0.28 * room;
+    if (r2 < len) d[r2] += g * 0.16 * room;
+    // pinna notch approximation: small negative tap, elevation dependent
+    const notch = delay + 3 + Math.round((30 - elB) / 20);
+    if (notch < len) d[notch] -= g * 0.22;
+  }
+  if (_hrirCache.size > 96) _hrirCache.clear();
+  _hrirCache.set(key, buf);
+  return buf;
+}
+function getHrirMonoBuffer(ch, azDeg, elDeg, headScale = 1.0, room = 0.25) {
+  // Per-ear mono copy of the synthetic HRIR, so the splitter -> convolver ->
+  // merger routing stays strictly mono per ear (a stereo buffer on a
+  // mono-fed convolver would leak the opposite ear's response back in).
+  const stereo = getHrirBuffer(azDeg, elDeg, headScale, room);
+  const key = `mono${ch}|${stereo.__hrirKey || ''}|${azDeg}|${elDeg}`;
+  const mono = audioCtx.createBuffer(1, stereo.length, stereo.sampleRate);
+  mono.copyToChannel(stereo.getChannelData(ch), 0);
+  return mono;
 }
 
 function createFxChain(ctx, fxConfig) {
@@ -370,20 +925,34 @@ function createFxChain(ctx, fxConfig) {
   const wetGain = ctx.createGain();
   const output = ctx.createGain();
 
+  // DC blocker at the wet entry: distortion/crusher can generate DC offset,
+  // which eats headroom and thumps on bypass. 6 Hz highpass is inaudible.
+  const dcBlock = ctx.createBiquadFilter();
+  dcBlock.type = 'highpass'; dcBlock.frequency.value = 6; dcBlock.Q.value = 0.5;
+
   input.connect(dryGain);
   dryGain.connect(output);
   input.connect(wetEntry);
+  wetEntry.connect(dcBlock);
   wetGain.connect(output);
 
+  // --- EQ: v2 is 5-band (was 3). Low/High shelves + 3 peaking with Q. ---
   const eqLow = ctx.createBiquadFilter(); eqLow.type = 'lowshelf';
-  const eqMid = ctx.createBiquadFilter(); eqMid.type = 'peaking'; eqMid.Q.value = 1.0;
+  const eqLowMid = ctx.createBiquadFilter(); eqLowMid.type = 'peaking';
+  const eqMid = ctx.createBiquadFilter(); eqMid.type = 'peaking';
+  const eqHighMid = ctx.createBiquadFilter(); eqHighMid.type = 'peaking';
   const eqHigh = ctx.createBiquadFilter(); eqHigh.type = 'highshelf';
-  eqLow.connect(eqMid);
-  eqMid.connect(eqHigh);
+  eqLow.connect(eqLowMid); eqLowMid.connect(eqMid);
+  eqMid.connect(eqHighMid); eqHighMid.connect(eqHigh);
 
+  // --- Comp: native detector + explicit makeup gain node (v1 had no makeup,
+  // so heavy compression just sounded quieter, never louder/tighter). ---
   const comp = ctx.createDynamicsCompressor();
+  const compMakeup = ctx.createGain();
+  comp.connect(compMakeup);
+
   const dist = ctx.createWaveShaper();
-  dist.oversample = '2x';
+  dist.oversample = '4x'; // v1: '2x'. 4x pushes aliasing products down ~12 dB+
 
   const crusherNode = workletLoaded ? new AudioWorkletNode(ctx, 'cuepad-crusher') : ctx.createGain();
   const pitchNode = workletLoaded ? new AudioWorkletNode(ctx, 'cuepad-pitch') : ctx.createGain();
@@ -392,24 +961,30 @@ function createFxChain(ctx, fxConfig) {
   formant.Q.value = 2.0;
   pitchNode.connect(formant);
 
+  // --- Space: delay with controllable feedback + damping filter in the loop
+  // (v1: feedback fixed at 0.35, no damping -> repeats stayed harsh/bright
+  // and could not be tuned or safely pushed). ---
   const spaceIn = ctx.createGain();
   const delayDry = ctx.createGain();
   const delay = ctx.createDelay(1.0);
   const delayFb = ctx.createGain(); delayFb.gain.value = 0.35;
+  const delayDamp = ctx.createBiquadFilter();
+  delayDamp.type = 'lowpass'; delayDamp.frequency.value = 6500; delayDamp.Q.value = 0.4;
   const delayWet = ctx.createGain();
   const delayOut = ctx.createGain();
 
   spaceIn.connect(delayDry);
   delayDry.connect(delayOut);
   spaceIn.connect(delay);
-  delay.connect(delayFb);
+  delay.connect(delayDamp);
+  delayDamp.connect(delayFb);
   delayFb.connect(delay);
   delay.connect(delayWet);
   delayWet.connect(delayOut);
 
   const reverbDry = ctx.createGain();
   const reverb = ctx.createConvolver();
-  reverb.buffer = getReverbBuffer(fxConfig.reverbSize || 'medium');
+  reverb.buffer = getReverbBuffer(fxConfig.reverbSize || 'medium', fxConfig.reverbDamping ?? 0.55, fxConfig.reverbPredelay ?? 0.02);
   const reverbWet = ctx.createGain();
   const spaceOut = ctx.createGain();
 
@@ -419,21 +994,71 @@ function createFxChain(ctx, fxConfig) {
   reverb.connect(reverbWet);
   reverbWet.connect(spaceOut);
 
+  // --- Binaural block (new in v2) ---
+  // in -> [plain | PannerNode(HRTF) | HRIR convolver pair | crossfeed] -> out
+  // Only one path is at unity at a time (crossfaded in applyFxParamsToChain).
+  const binIn = ctx.createGain();
+  const binOut = ctx.createGain();
+  const binPlain = ctx.createGain();
+  binIn.connect(binPlain); binPlain.connect(binOut);
+
+  const binPanner = ctx.createPanner();
+  binPanner.panningModel = 'HRTF';
+  binPanner.distanceModel = 'inverse';
+  binPanner.refDistance = 1; binPanner.maxDistance = 10000; binPanner.rolloffFactor = 1;
+  const binHrtfGain = ctx.createGain(); binHrtfGain.gain.value = 0;
+  binIn.connect(binPanner); binPanner.connect(binHrtfGain); binHrtfGain.connect(binOut);
+
+  const binSplit = ctx.createChannelSplitter(2);
+  const binConvL = ctx.createConvolver();
+  const binConvR = ctx.createConvolver();
+  const binMerge = ctx.createChannelMerger(2);
+  const binHrirGain = ctx.createGain(); binHrirGain.gain.value = 0;
+  binIn.connect(binSplit);
+  binSplit.connect(binConvL, 0); binSplit.connect(binConvR, 1);
+  binConvL.connect(binMerge, 0, 0); binConvR.connect(binMerge, 0, 1);
+  binMerge.connect(binHrirGain); binHrirGain.connect(binOut);
+  binConvL.buffer = getHrirMonoBuffer(0, fxConfig.binAzimuth || 0, fxConfig.binElevation || 0, fxConfig.binHeadScale || 1, fxConfig.binRoom ?? 0.25);
+  binConvR.buffer = getHrirMonoBuffer(1, fxConfig.binAzimuth || 0, fxConfig.binElevation || 0, fxConfig.binHeadScale || 1, fxConfig.binRoom ?? 0.25);
+
+  // Crossfeed (Meier-style): each ear gets a low-passed, slightly delayed,
+  // attenuated copy of the opposite channel. Makes headphone playback of
+  // hard-panned material sound externalised instead of "inside the skull".
+  const binCfSplit = ctx.createChannelSplitter(2);
+  const binCfMerge = ctx.createChannelMerger(2);
+  const cfDirectL = ctx.createGain(), cfDirectR = ctx.createGain();
+  const cfCrossL = ctx.createGain(), cfCrossR = ctx.createGain();
+  cfCrossL.gain.value = 0; cfCrossR.gain.value = 0;
+  const cfLpL = ctx.createBiquadFilter(); cfLpL.type = 'lowpass'; cfLpL.frequency.value = 700;
+  const cfLpR = ctx.createBiquadFilter(); cfLpR.type = 'lowpass'; cfLpR.frequency.value = 700;
+  const cfDelayL = ctx.createDelay(0.002); cfDelayL.delayTime.value = 0.00024;
+  const cfDelayR = ctx.createDelay(0.002); cfDelayR.delayTime.value = 0.00024;
+  const binCfGain = ctx.createGain(); binCfGain.gain.value = 0;
+  binIn.connect(binCfSplit);
+  binCfSplit.connect(cfDirectL, 0); cfDirectL.connect(binCfMerge, 0, 0);
+  binCfSplit.connect(cfDirectR, 1); cfDirectR.connect(binCfMerge, 0, 1);
+  binCfSplit.connect(cfLpR, 1); cfLpR.connect(cfDelayR); cfDelayR.connect(cfCrossL); cfCrossL.connect(binCfMerge, 0, 0);
+  binCfSplit.connect(cfLpL, 0); cfLpL.connect(cfDelayL); cfDelayL.connect(cfCrossR); cfCrossR.connect(binCfMerge, 0, 1);
+  binCfMerge.connect(binCfGain); binCfGain.connect(binOut);
+
   const blocks = {
     eq: { in: eqLow, out: eqHigh },
-    comp: { in: comp, out: comp },
+    comp: { in: comp, out: compMakeup },
     dist: { in: dist, out: dist },
     crusher: { in: crusherNode, out: crusherNode },
     pitch: { in: pitchNode, out: formant },
-    space: { in: spaceIn, out: spaceOut }
+    space: { in: spaceIn, out: spaceOut },
+    binaural: { in: binIn, out: binOut }
   };
 
   const chain = {
-    input, wetEntry, dryGain, wetGain, output,
-    blocks, eqLow, eqMid, eqHigh, comp, dist,
+    input, wetEntry, dryGain, wetGain, output, dcBlock,
+    blocks, eqLow, eqLowMid, eqMid, eqHighMid, eqHigh, comp, compMakeup, dist,
     crusherNode, pitchNode, formant,
-    delay, delayDry, delayWet,
+    delay, delayDry, delayWet, delayFb, delayDamp,
     reverb, reverbDry, reverbWet,
+    binPanner, binPlain, binHrtfGain, binHrirGain, binCfGain, cfCrossL, cfCrossR, binConvL, binConvR,
+    _binAzApplied: null,
     dispose() {
       try { input.disconnect(); } catch {}
       try { output.disconnect(); } catch {}
@@ -447,16 +1072,16 @@ function createFxChain(ctx, fxConfig) {
 }
 
 function reconnectFxOrder(chain, order) {
-  try { chain.wetEntry.disconnect(); } catch {}
+  try { chain.dcBlock.disconnect(); } catch {}
   Object.values(chain.blocks).forEach((b) => {
     try { b.out.disconnect(); } catch {}
   });
 
-  const list = Array.isArray(order) && order.length === DEFAULT_FX_ORDER.length
-    ? order
+  const list = (Array.isArray(order) && order.length)
+    ? order.filter((k) => chain.blocks[k])
     : DEFAULT_FX_ORDER;
 
-  let prevOut = chain.wetEntry;
+  let prevOut = chain.dcBlock;
   list.forEach((key) => {
     const blk = chain.blocks[key];
     if (blk) {
@@ -470,47 +1095,152 @@ function reconnectFxOrder(chain, order) {
 function applyFxParamsToChain(chain, fx) {
   if (!chain || !audioCtx) return;
   const now = audioCtx.currentTime;
+  const T = 0.03; // unified smoothing time-constant (v1 mixed 0.015/0.02 and
+                  // setValueAtTime for worklets -> zipper noise on drags)
 
   chain.dryGain.gain.setTargetAtTime(fx.enabled ? 0 : 1, now, 0.015);
   chain.wetGain.gain.setTargetAtTime(fx.enabled ? 1 : 0, now, 0.015);
 
-  chain.eqLow.frequency.setTargetAtTime(fx.eqLowFreq, now, 0.02);
-  chain.eqLow.gain.setTargetAtTime(fx.eqLow, now, 0.02);
-  chain.eqMid.frequency.setTargetAtTime(fx.eqMidFreq, now, 0.02);
-  chain.eqMid.gain.setTargetAtTime(fx.eqMid, now, 0.02);
-  chain.eqHigh.frequency.setTargetAtTime(fx.eqHighFreq, now, 0.02);
-  chain.eqHigh.gain.setTargetAtTime(fx.eqHigh, now, 0.02);
+  // EQ (5-band)
+  chain.eqLow.frequency.setTargetAtTime(fx.eqLowFreq, now, T);
+  chain.eqLow.gain.setTargetAtTime(fx.eqLow, now, T);
+  chain.eqLowMid.frequency.setTargetAtTime(fx.eqLowMidFreq ?? 400, now, T);
+  chain.eqLowMid.gain.setTargetAtTime(fx.eqLowMid ?? 0, now, T);
+  chain.eqLowMid.Q.setTargetAtTime(fx.eqLowMidQ ?? 0.9, now, T);
+  chain.eqMid.frequency.setTargetAtTime(fx.eqMidFreq, now, T);
+  chain.eqMid.gain.setTargetAtTime(fx.eqMid, now, T);
+  chain.eqMid.Q.setTargetAtTime(fx.eqMidQ ?? 1.0, now, T);
+  chain.eqHighMid.frequency.setTargetAtTime(fx.eqHighMidFreq ?? 2500, now, T);
+  chain.eqHighMid.gain.setTargetAtTime(fx.eqHighMid ?? 0, now, T);
+  chain.eqHighMid.Q.setTargetAtTime(fx.eqHighMidQ ?? 0.9, now, T);
+  chain.eqHigh.frequency.setTargetAtTime(fx.eqHighFreq, now, T);
+  chain.eqHigh.gain.setTargetAtTime(fx.eqHigh, now, T);
 
-  chain.comp.threshold.setTargetAtTime(fx.compThresh, now, 0.02);
-  chain.comp.ratio.setTargetAtTime(fx.compRatio, now, 0.02);
+  // Comp (full controls + makeup in dB -> linear)
+  chain.comp.threshold.setTargetAtTime(fx.compThresh, now, T);
+  chain.comp.knee.setTargetAtTime(fx.compKnee ?? 18, now, T);
+  chain.comp.ratio.setTargetAtTime(fx.compRatio, now, T);
+  chain.comp.attack.setTargetAtTime(fx.compAttack ?? 0.01, now, T);
+  chain.comp.release.setTargetAtTime(fx.compRelease ?? 0.24, now, T);
+  chain.compMakeup.gain.setTargetAtTime(Math.pow(10, (fx.compMakeup ?? 0) / 20), now, T);
+
   chain.dist.curve = makeDistortionCurve(fx.dist);
 
   const fFreq = Math.max(220, Math.min(5500, 1200 * Math.pow(2, fx.formant / 28)));
-  chain.formant.frequency.setTargetAtTime(fFreq, now, 0.02);
-  chain.formant.gain.setTargetAtTime(fx.formant === 0 ? 0 : Math.min(12, Math.abs(fx.formant) * 0.24), now, 0.02);
+  chain.formant.frequency.setTargetAtTime(fFreq, now, T);
+  chain.formant.gain.setTargetAtTime(fx.formant === 0 ? 0 : Math.min(12, Math.abs(fx.formant) * 0.24), now, T);
 
   if (workletLoaded) {
+    // setTargetAtTime (smoothed) instead of v1's setValueAtTime (steppy)
     if (chain.crusherNode.parameters) {
-      chain.crusherNode.parameters.get('bitDepth').setValueAtTime(fx.bitDepth, now);
-      chain.crusherNode.parameters.get('downsample').setValueAtTime(fx.bitRate, now);
+      chain.crusherNode.parameters.get('bitDepth').setTargetAtTime(fx.bitDepth, now, T);
+      chain.crusherNode.parameters.get('downsample').setTargetAtTime(fx.bitRate, now, T);
     }
     if (chain.pitchNode.parameters) {
-      chain.pitchNode.parameters.get('pitchSemis').setValueAtTime(fx.pitch, now);
+      chain.pitchNode.parameters.get('pitchSemis').setTargetAtTime(fx.pitch, now, T);
     }
   }
 
+  // Delay (feedback + damping now controllable, clamped for stability)
   const dMix = Math.max(0, Math.min(1, fx.delayMix));
-  chain.delay.delayTime.setTargetAtTime(fx.delayTime, now, 0.02);
-  chain.delayDry.gain.setTargetAtTime(1 - dMix, now, 0.02);
-  chain.delayWet.gain.setTargetAtTime(dMix, now, 0.02);
+  chain.delay.delayTime.setTargetAtTime(fx.delayTime, now, T);
+  chain.delayDry.gain.setTargetAtTime(1 - dMix, now, T);
+  chain.delayWet.gain.setTargetAtTime(dMix, now, T);
+  chain.delayFb.gain.setTargetAtTime(Math.min(0.85, Math.max(0, fx.delayFeedback ?? 0.35)), now, T);
+  chain.delayDamp.frequency.setTargetAtTime(fx.delayDamping ?? 6500, now, T);
 
-  const targetRevBuf = getReverbBuffer(fx.reverbSize || 'medium');
+  // Reverb (IR regenerated only when size/damping/predelay bucket changes)
+  const targetRevBuf = getReverbBuffer(fx.reverbSize || 'medium', fx.reverbDamping ?? 0.55, fx.reverbPredelay ?? 0.02);
   if (chain.reverb.buffer !== targetRevBuf) {
     chain.reverb.buffer = targetRevBuf;
   }
   const rMix = Math.max(0, Math.min(1, fx.reverbMix));
-  chain.reverbDry.gain.setTargetAtTime(1 - rMix, now, 0.02);
-  chain.reverbWet.gain.setTargetAtTime(rMix, now, 0.02);
+  chain.reverbDry.gain.setTargetAtTime(1 - rMix, now, T);
+  chain.reverbWet.gain.setTargetAtTime(rMix, now, T);
+
+  // --- Binaural ---
+  const binOn = fx.enabled && (fx.binEnabled ?? true) && fx.binMode !== 'off';
+  const mode = binOn ? fx.binMode : 'off';
+  chain.binPlain.gain.setTargetAtTime(mode === 'off' ? 1 : 0, now, T);
+  chain.binHrtfGain.gain.setTargetAtTime(mode === 'hrtf' ? 1 : 0, now, T);
+  chain.binHrirGain.gain.setTargetAtTime(mode === 'hrir' ? 1 : 0, now, T);
+  chain.binCfGain.gain.setTargetAtTime(mode === 'crossfeed' ? 1 : 0, now, T);
+  if (chain.cfCrossL) {
+    const cf = Math.max(0, Math.min(1, fx.binCrossfeed ?? 0.35)) * 0.6;
+    chain.cfCrossL.gain.setTargetAtTime(cf, now, T);
+    chain.cfCrossR.gain.setTargetAtTime(cf, now, T);
+  }
+  // Position -> Web Audio listener-relative coordinates (front = -Z, right = +X)
+  let az = fx.binAzimuth || 0;
+  if ((fx.binOrbit || 0) !== 0 && fx._binOrbitBase !== undefined) az = fx._binOrbitAz ?? az;
+  const azR = az * Math.PI / 180;
+  const elR = (fx.binElevation || 0) * Math.PI / 180;
+  const dist = Math.max(0.25, Math.min(8, fx.binDistance ?? 1.2));
+  const px = Math.sin(azR) * Math.cos(elR) * dist;
+  const py = Math.sin(elR) * dist;
+  const pz = -Math.cos(azR) * Math.cos(elR) * dist;
+  if (chain.binPanner.positionX) {
+    chain.binPanner.positionX.setTargetAtTime(px, now, T);
+    chain.binPanner.positionY.setTargetAtTime(py, now, T);
+    chain.binPanner.positionZ.setTargetAtTime(pz, now, T);
+  } else if (chain.binPanner.setPosition) {
+    chain.binPanner.setPosition(px, py, pz);
+  }
+  // HRIR convolvers: swap buffers only when the 15-degree bucket changes
+  const bucket = `${Math.round(az / 15)}|${Math.round((fx.binElevation || 0) / 15)}|${(fx.binHeadScale || 1).toFixed(2)}|${Math.round((fx.binRoom ?? 0.25) * 10)}`;
+  if (mode === 'hrir' && chain._binBucket !== bucket) {
+    chain._binBucket = bucket;
+    chain.binConvL.buffer = getHrirMonoBuffer(0, az, fx.binElevation || 0, fx.binHeadScale || 1, fx.binRoom ?? 0.25);
+    chain.binConvR.buffer = getHrirMonoBuffer(1, az, fx.binElevation || 0, fx.binHeadScale || 1, fx.binRoom ?? 0.25);
+  }
+}
+
+// Auto-orbit driver: advances binAzimuth for the mic chain and live voices
+// while binOrbit != 0. Runs only while at least one chain needs it.
+let _orbitTimer = null;
+function refreshOrbitTimer() {
+  const needs = [];
+  if (state.micFx && state.micFx.enabled && (state.micFx.binOrbit || 0) !== 0) needs.push(state.micFx);
+  for (const v of activeVoices.values()) { const f = v && v.padFxRef; if (f && f.enabled && (f.binOrbit || 0) !== 0) needs.push(f); }
+  if (needs.length && !_orbitTimer) {
+    let last = performance.now();
+    _orbitTimer = setInterval(() => {
+      const t = performance.now(); const dt = (t - last) / 1000; last = t;
+      const step = (fx) => { fx._binOrbitAz = ((fx._binOrbitAz ?? fx.binAzimuth ?? 0) + (fx.binOrbit || 0) * dt + 540) % 360 - 180; };
+      if (state.micFx && (state.micFx.binOrbit || 0) !== 0) { step(state.micFx); if (micFxChain) applyFxParamsToChain(micFxChain, state.micFx); }
+      for (const v of activeVoices.values()) { const f = v && v.padFxRef; if (f && (f.binOrbit || 0) !== 0) { step(f); if (v.fxChain) applyFxParamsToChain(v.fxChain, f); } }
+    }, 90);
+  } else if (!needs.length && _orbitTimer) {
+    clearInterval(_orbitTimer); _orbitTimer = null;
+  }
+}
+
+// ---------- Acceleration capability report (GPU / NPU) ----------
+// Honest browser reality (2026): AudioWorkletGlobalScope has no GPU/NPU
+// access, so the *realtime* chain cannot run on GPU/NPU in a browser.
+// What CAN use them:
+//   - WebGPU: offline/bounce rendering, IR & HRIR pre-computation, FFT work
+//   - WebNN (navigator.ml) / ONNX Runtime Web 'webnn' EP: neural models
+//     (denoise, neural amp/reverb) -- inference, typically offline or
+//     chunked, not per-128-sample realtime.
+// This function only *detects and reports*; it never fakes acceleration.
+function detectAccelCapabilities() {
+  const caps = {
+    webgpu: !!navigator.gpu,
+    webnn: !!(navigator.ml && navigator.ml.createContext),
+    wasmSimd: (() => { try { return WebAssembly.validate(new Uint8Array([0,97,115,109,1,0,0,0,1,5,1,96,0,1,123,3,2,1,0,10,10,1,8,0,65,0,253,15,26,11])); } catch { return false; } })(),
+    audioWorklet: !!(window.AudioContext && AudioContext.prototype.audioWorklet !== undefined),
+    sampleRate: audioCtx ? audioCtx.sampleRate : null,
+    baseLatency: audioCtx ? (audioCtx.baseLatency ?? null) : null,
+    outputLatency: audioCtx ? (audioCtx.outputLatency ?? null) : null
+  };
+  caps.summary = [
+    caps.webgpu ? 'WebGPU: 利用可（オフライン/IR計算）' : 'WebGPU: 未対応',
+    caps.webnn ? 'WebNN/NPU: 利用可（推論系のみ）' : 'WebNN/NPU: 未対応',
+    caps.wasmSimd ? 'WASM SIMD: 利用可' : 'WASM SIMD: 未対応',
+    'リアルタイムFX: AudioWorklet (CPU) が現行ブラウザの上限'
+  ].join(' / ');
+  return caps;
 }
 
 async function ensureAudio() {
@@ -541,15 +1271,38 @@ async function ensureAudio() {
       }
     }
 
+    // v2 master limiter: v1 had no ceiling at all -- stacked pads + makeup
+    // gain + reverb could clip the destination hard. Brickwall-ish settings.
+    masterLimiter = audioCtx.createDynamicsCompressor();
+    masterLimiter.threshold.value = -3;
+    masterLimiter.knee.value = 0;
+    masterLimiter.ratio.value = 20;
+    masterLimiter.attack.value = 0.002;
+    masterLimiter.release.value = 0.24;
+    djNodes = createDjChain(audioCtx);
     samplerBus.connect(samplerMasterGain);
-    samplerMasterGain.connect(localMonitorGain);
-    samplerMasterGain.connect(broadcastBus);
+    samplerMasterGain.connect(djNodes.input);
+    djNodes.output.connect(masterLimiter);
+    masterLimiter.connect(localMonitorGain);
+    masterLimiter.connect(broadcastBus);
 
     rtcRemoteGain.connect(localMonitorGain);
     localMonitorGain.connect(audioCtx.destination);
     broadcastBus.connect(rtcStreamDest);
 
     micFxChain = createFxChain(audioCtx, state.micFx);
+    djMicNodes = createDjChain(audioCtx);
+    micFxChain.output.connect(djMicNodes.input);
+    djMicNodes.output.connect(broadcastBus);
+    deckBus1 = audioCtx.createGain();
+    deckBus2 = audioCtx.createGain();
+    deckBus1.connect(samplerMasterGain);
+    deckBus2.connect(samplerMasterGain);
+    deckEngines[1] = createDeckEngine(1, deckBus1);
+    deckEngines[2] = createDeckEngine(2, deckBus2);
+    startDeckWatch();
+    djBeatAnchor = audioCtx.currentTime;
+    applyDjParams();
     applyCommGains();
   }
   if (audioCtx.state === 'suspended') {
@@ -658,6 +1411,7 @@ async function togglePad(pad, forceStartAt = null, forceOneShotForPlaylist = fal
     source: src,
     gain,
     fxChain,
+    padFxRef: pad.fx,
     startedAt: now,
     offset,
     duration: buffer.duration,
@@ -868,8 +1622,8 @@ async function toggleMic() {
 
       micSource.connect(micGain);
       micGain.connect(micFxChain.input);
-      micFxChain.output.connect(broadcastBus);
-      micFxChain.output.connect(micMonitorGain);
+      // mic -> per-pad FX -> DJ FX (filter/glitch/delay) -> broadcast/monitor
+      if (djMicNodes) djMicNodes.output.connect(micMonitorGain);
       micMonitorGain.connect(localMonitorGain);
 
       micEnabled = true;
@@ -883,8 +1637,8 @@ async function toggleMic() {
     if (micStream) micStream.getTracks().forEach((t) => t.stop());
     if (micSource) micSource.disconnect();
     if (micGain) micGain.disconnect();
-    if (micFxChain) {
-      try { micFxChain.output.disconnect(); } catch {}
+    if (djMicNodes && micMonitorGain) {
+      try { djMicNodes.output.disconnect(micMonitorGain); } catch {}
     }
     micEnabled = false;
     btn.textContent = 'OFF';
@@ -2513,7 +3267,1208 @@ function drawWaveform() {
   ctx.fillRect(xS, 0, 3, h);
 }
 
-// ===== 11. FXモーダル =====
+
+// Glitch algorithm on the main thread, used only when AudioWorklet is
+// unavailable (notably some file:// environments). Same behaviour as the
+// worklet version, at ScriptProcessor block granularity.
+class GlitchEngineCore {
+  constructor(sampleRate) {
+    this.bufSize = Math.floor(sampleRate * 2);
+    this.ringL = new Float32Array(this.bufSize);
+    this.ringR = new Float32Array(this.bufSize);
+    this.write = 0; this.count = 0; this.wet = 0; this.wasOn = false;
+    this.repStart = 0; this.repPos = 0; this.revBase = 0; this.revPhase = 0; this.gateEnv = 1;
+  }
+  readAt(buf, idx) { const n = this.bufSize; return buf[((idx % n) + n) % n]; }
+  processBlock(inL, inR, outL, outR, prm) {
+    const mode = Math.round(prm.mode), mix = prm.mix, depth = prm.gateDepth;
+    for (let i = 0; i < inL.length; i++) {
+      const xL = inL[i], xR = inR[i];
+      this.ringL[this.write] = xL; this.ringR[this.write] = xR;
+      const sliceLen = Math.max(128, Math.round(prm.sliceLen));
+      const on = prm.active > 0.5;
+      this.wet += ((on ? mix : 0) - this.wet) * 0.006;
+      if (on && !this.wasOn) { this.repStart = this.write - sliceLen; this.repPos = 0; this.revPhase = 0; this.revBase = this.write - sliceLen; }
+      this.wasOn = on;
+      let wL = xL, wR = xR;
+      if (mode === 1) {
+        const pos = this.repStart + this.repPos;
+        wL = this.readAt(this.ringL, pos); wR = this.readAt(this.ringR, pos);
+        const fadeN = 32;
+        if (this.repPos >= sliceLen - fadeN) {
+          const f = (this.repPos - (sliceLen - fadeN)) / fadeN;
+          wL = wL * (1 - f) + this.readAt(this.ringL, this.repStart) * f;
+          wR = wR * (1 - f) + this.readAt(this.ringR, this.repStart) * f;
+        }
+        this.repPos = (this.repPos + 1) % sliceLen;
+      } else if (mode === 2) {
+        if (this.revPhase >= sliceLen) { this.revPhase = 0; this.revBase = this.write - sliceLen; }
+        const pos = this.revBase + (sliceLen - 1 - this.revPhase);
+        wL = this.readAt(this.ringL, pos); wR = this.readAt(this.ringR, pos);
+        this.revPhase++;
+      } else {
+        const phase = this.count % sliceLen;
+        const gT = phase < sliceLen * 0.5 ? 1 : 1 - depth;
+        this.gateEnv += (gT - this.gateEnv) * 0.045;
+        wL = xL * this.gateEnv; wR = xR * this.gateEnv;
+      }
+      outL[i] = xL * (1 - this.wet) + wL * this.wet;
+      outR[i] = xR * (1 - this.wet) + wR * this.wet;
+      this.write = (this.write + 1) % this.bufSize;
+      this.count++;
+    }
+  }
+}
+function createGlitchFallbackNode(ctx) {
+  const core = new GlitchEngineCore(ctx.sampleRate);
+  const node = ctx.createScriptProcessor(1024, 2, 2);
+  const mkParam = (v) => ({ value: v,
+    setValueAtTime(v2) { this.value = v2; },
+    setTargetAtTime(v2) { this.value = v2; },
+    cancelScheduledValues() {} });
+  const params = {
+    active: mkParam(0), mode: mkParam(1), sliceLen: mkParam(12000),
+    mix: mkParam(0.85), gateDepth: mkParam(0.92)
+  };
+  node.parameters = { get: (name) => params[name] };
+  node.onaudioprocess = (e) => {
+    const inL = e.inputBuffer.getChannelData(0);
+    const inR = e.inputBuffer.numberOfChannels > 1 ? e.inputBuffer.getChannelData(1) : inL;
+    const outL = e.outputBuffer.getChannelData(0);
+    const outR = e.outputBuffer.numberOfChannels > 1 ? e.outputBuffer.getChannelData(1) : outL;
+    core.processBlock(inL, inR, outL, outR, {
+      active: params.active.value, mode: params.mode.value,
+      sliceLen: params.sliceLen.value, mix: params.mix.value, gateDepth: params.gateDepth.value
+    });
+  };
+  return node;
+}
+
+// ===== 11.5 DJモード (マスター段: 可変フィルター / グリッチ / BPM同期) =====
+let djNodes = null;
+let djMicNodes = null;
+let deckBus1 = null, deckBus2 = null;
+let djBeatAnchor = 0;      // audioCtx.currentTime of the current bar's beat 1
+let djDisplayRunning = false;
+const djTapTimes = [];
+
+function createDjChain(ctx) {
+  const input = ctx.createGain();
+  const dry = ctx.createGain();
+  const wetIn = ctx.createGain();
+  const output = ctx.createGain();
+  input.connect(dry); dry.connect(output);
+  input.connect(wetIn);
+
+  // Variable filter: HP pair -> LP pair (each pair = 24 dB/oct total)
+  const hp1 = ctx.createBiquadFilter(); hp1.type = 'highpass';
+  const hp2 = ctx.createBiquadFilter(); hp2.type = 'highpass';
+  const lp1 = ctx.createBiquadFilter(); lp1.type = 'lowpass';
+  const lp2 = ctx.createBiquadFilter(); lp2.type = 'lowpass';
+  wetIn.connect(hp1); hp1.connect(hp2); hp2.connect(lp1); lp1.connect(lp2);
+
+  let glitch;
+  if (workletLoaded) glitch = new AudioWorkletNode(ctx, 'cuepad-glitch');
+  else if (ctx.createScriptProcessor) { try { glitch = createGlitchFallbackNode(ctx); } catch { glitch = ctx.createGain(); } }
+  else glitch = ctx.createGain();
+  lp2.connect(glitch);
+
+  // BPM-synced delay
+  const dDry = ctx.createGain();
+  const delay = ctx.createDelay(2.0);
+  const dFb = ctx.createGain();
+  const dDamp = ctx.createBiquadFilter(); dDamp.type = 'lowpass'; dDamp.frequency.value = 6000;
+  const dWet = ctx.createGain();
+  const wetOut = ctx.createGain();
+  glitch.connect(dDry); dDry.connect(wetOut);
+  glitch.connect(delay); delay.connect(dDamp); dDamp.connect(dFb); dFb.connect(delay);
+  delay.connect(dWet); dWet.connect(wetOut);
+  wetOut.connect(output);
+
+  const analyser = ctx.createAnalyser();
+  analyser.fftSize = 2048;
+  analyser.smoothingTimeConstant = 0.78;
+  output.connect(analyser);
+
+  return { input, dry, wetIn, output, hp1, hp2, lp1, lp2, glitch, delay, dFb, dWet, analyser };
+}
+
+function djBeatLen() { return 60 / (normalizeDj(state.dj).bpm || 128); }
+
+function applyDjToChain(nodes, dj) {
+  if (!nodes || !audioCtx) return;
+  const now = audioCtx.currentTime, T = 0.03;
+  nodes.dry.gain.setTargetAtTime(dj.enabled ? 0 : 1, now, 0.015);
+  nodes.wetIn.gain.setTargetAtTime(dj.enabled ? 1 : 0, now, 0.015);
+  const m = djFilterMapping(dj.filterX, dj.filterY);
+  for (const f of [nodes.hp1, nodes.hp2]) {
+    f.frequency.setTargetAtTime(m.hpFreq, now, T);
+    f.Q.setTargetAtTime(Math.max(0.7, m.q * 0.72), now, T);
+  }
+  for (const f of [nodes.lp1, nodes.lp2]) {
+    f.frequency.setTargetAtTime(m.lpFreq, now, T);
+    f.Q.setTargetAtTime(Math.max(0.7, m.q * 0.72), now, T);
+  }
+  if (nodes.glitch.parameters) {
+    nodes.glitch.parameters.get('mode').setTargetAtTime(dj.glitchMode, now, T);
+    nodes.glitch.parameters.get('mix').setTargetAtTime(dj.glitchMix, now, T);
+    nodes.glitch.parameters.get('sliceLen').setTargetAtTime(
+      Math.max(128, Math.floor(audioCtx.sampleRate * djSliceSeconds(dj.bpm, dj.glitchDiv))), now, T);
+  }
+  const dSec = dj.delaySync ? djDelaySeconds(dj.bpm, dj.delayDiv) : dj.delayTime;
+  nodes.delay.delayTime.setTargetAtTime(Math.min(1.9, dSec), now, T);
+  nodes.dFb.gain.setTargetAtTime(Math.min(0.85, dj.delayFeedback), now, T);
+  nodes.dWet.gain.setTargetAtTime(Math.max(0, Math.min(1, dj.delayMix)), now, T);
+}
+function applyDjParams() {
+  if (!audioCtx) return;
+  const dj = normalizeDj(state.dj);
+  state.dj = dj;
+  applyDjToChain(djNodes, dj);
+  applyDjToChain(djMicNodes, dj);
+  if (deckBus1 && deckBus2) {
+    const [g1, g2] = djXfadeGains(dj.xfade);
+    const now = audioCtx.currentTime;
+    deckBus1.gain.setTargetAtTime(g1, now, 0.02);
+    deckBus2.gain.setTargetAtTime(g2, now, 0.02);
+  }
+  applyDjSync();
+  const chip = $('btn-dj');
+  if (chip) chip.classList.toggle('on', dj.enabled);
+  syncDjUi();
+}
+function applyDjSync() {
+  const dj = normalizeDj(state.dj);
+  const t1 = djDeckTrack(1), t2 = djDeckTrack(2);
+  const [r1, r2] = djComputeRates({
+    t1Bpm: t1 ? t1.bpm : 0, t2Bpm: t2 ? t2.bpm : 0,
+    masterBpm: dj.bpm, target: dj.syncTarget,
+    sync1: dj.syncDeck1, sync2: dj.syncDeck2,
+    factor1: dj.syncFactor1, factor2: dj.syncFactor2
+  });
+  for (const no of [1, 2]) {
+    const eng = deckEngines[no];
+    const want = no === 1 ? dj.pitchMode1 : dj.pitchMode2;
+    if (eng && eng.pitchMode !== want) eng.setPitchMode(want);
+    const pmBtn = $(`dj${no}-pitch-mode`);
+    if (pmBtn) {
+      const eff = eng ? eng.effectivePitchMode() : want;
+      pmBtn.textContent = eff === 'key' ? '🎵 KEY LOCK' : '💿 VINYL';
+      pmBtn.classList.toggle('on', eff === 'key');
+      pmBtn.title = want === 'key' && eff !== 'key'
+        ? 'このブラウザは preservesPitch 非対応のため VINYL で再生しています'
+        : '再生速度でピッチが変わる VINYL / 変わらない KEY LOCK を切替';
+    }
+  }
+  for (const [no, r] of [[1, r1], [2, r2]]) {
+    const eng = deckEngines[no];
+    if (eng && Math.abs(eng.tempoRate - r) > 0.0005) { eng.tempoRate = r; eng.pushRate(); }
+  }
+  const info = $('dj-sync-info');
+  if (info) {
+    const tgt = dj.syncTarget === 'master' ? `設定BPM ${Math.round(dj.bpm * 10) / 10}` : (dj.syncTarget === 'disc1' ? 'DISC1' : 'DISC2');
+    info.textContent = `SYNC先: ${tgt} / DISC1 ×${r1.toFixed(3)} / DISC2 ×${r2.toFixed(3)}`;
+  }
+  for (const no of [1, 2]) {
+    const b = $(`dj${no}-sync`);
+    if (b) b.classList.toggle('on', no === 1 ? dj.syncDeck1 : dj.syncDeck2);
+    const fac = no === 1 ? dj.syncFactor1 : dj.syncFactor2;
+    document.querySelectorAll(`.dj-factor-btn[data-deck="${no}"]`).forEach((fb) => {
+      fb.classList.toggle('on', Number(fb.dataset.factor) === fac);
+    });
+    const rateEl = $(`dj${no}-rate`);
+    if (rateEl) {
+      const r = no === 1 ? r1 : r2;
+      const on = no === 1 ? dj.syncDeck1 : dj.syncDeck2;
+      rateEl.textContent = on && r !== 1 ? `SYNC ×${r.toFixed(3)}` : (r !== 1 ? `×${r.toFixed(3)}` : '');
+    }
+  }
+}
+
+// 頭合わせ: align the non-reference deck's beat phase to the reference
+// deck (SYNC target deck, or DISC1 when the target is 設定BPM). Seeks the
+// target deck; if it is playing it keeps playing from the aligned spot.
+function beatAlignDecks() {
+  const dj = normalizeDj(state.dj);
+  const refNo = dj.syncTarget === 'disc2' ? 2 : 1;
+  const tgtNo = refNo === 1 ? 2 : 1;
+  const refTr = djDeckTrack(refNo), tgtTr = djDeckTrack(tgtNo);
+  if (!djDecks[refNo].buffer || !djDecks[tgtNo].buffer) { uiAlert('両方のDISCに曲をロードしてください'); return; }
+  if (!refTr || !tgtTr || !(refTr.bpm > 0) || !(tgtTr.bpm > 0)) { uiAlert('両方の曲のBPMが必要です（BPM推定を実行してください）'); return; }
+  const newPos = djAlignPosition(djDeckPosition(refNo), refTr.bpm, djDeckPosition(tgtNo), tgtTr.bpm);
+  const eng = deckEngines[tgtNo];
+  if (eng) eng.seek(newPos);
+  djDecks[tgtNo].offset = newPos;
+  renderDjDecks();
+}
+
+function djBeatPhase() {
+  if (!audioCtx) return { beat: 0, phase: 0 };
+  const pos = (audioCtx.currentTime - djBeatAnchor) / djBeatLen();
+  const beat = Math.floor(pos);
+  return { beat, phase: pos - beat, barBeat: ((beat % 4) + 4) % 4 };
+}
+function djResetBeat() {
+  if (audioCtx) djBeatAnchor = audioCtx.currentTime;
+}
+// Momentary glitch activation. With quantize on, activation is scheduled on
+// the AudioParam timeline at the next slice boundary of the beat clock, so
+// repeats land on the grid instead of whenever the finger happened to land.
+function setDjGlitchActive(on) {
+  if (!audioCtx) return;
+  const dj = normalizeDj(state.dj);
+  for (const nodes of [djNodes, djMicNodes]) {
+    if (!nodes || !nodes.glitch.parameters) continue;
+    const param = nodes.glitch.parameters.get('active');
+  const now = audioCtx.currentTime;
+  param.cancelScheduledValues(now);
+  if (on && dj.enabled && dj.quantize) {
+    const slice = djSliceSeconds(dj.bpm, dj.glitchDiv);
+    const pos = (now - djBeatAnchor) / slice;
+    const next = (Math.floor(pos) + 1) * slice + djBeatAnchor;
+    param.setValueAtTime(0, now);
+    param.setValueAtTime(1, Math.max(now + 0.005, next));
+    } else {
+      param.setValueAtTime(on && dj.enabled ? 1 : 0, now);
+    }
+  }
+  const pad = $('dj-glitch-pad');
+  if (pad) pad.classList.toggle('active', !!on);
+}
+function djTapTempo() {
+  const t = performance.now();
+  while (djTapTimes.length && t - djTapTimes[0] > 2000) djTapTimes.shift();
+  djTapTimes.push(t);
+  if (djTapTimes.length >= 2) {
+    const iv = [];
+    for (let i = 1; i < djTapTimes.length; i++) iv.push(djTapTimes[i] - djTapTimes[i - 1]);
+    const avg = iv.reduce((a, b) => a + b, 0) / iv.length;
+    const bpm = Math.round(Math.min(220, Math.max(50, 60000 / avg)));
+    state.dj = normalizeDj(state.dj);
+    state.dj.bpm = bpm;
+    applyDjParams();
+    saveMeta();
+  }
+  const tapBtn = $('dj-tap');
+  if (tapBtn) { tapBtn.classList.add('hit'); setTimeout(() => tapBtn.classList.remove('hit'), 90); }
+}
+
+// ---- DJ display (spectrum + waveform + filter curve + beat) ----
+function djDrawDisplay() {
+  const cv = $('dj-display');
+  if (!cv || !djNodes) return;
+  const g = cv.getContext('2d');
+  const W = cv.width, H = cv.height;
+  g.clearRect(0, 0, W, H);
+  g.fillStyle = 'rgba(10,12,22,0.92)';
+  g.fillRect(0, 0, W, H);
+  const an = djNodes.analyser;
+  const freq = new Uint8Array(an.frequencyBinCount);
+  an.getByteFrequencyData(freq);
+  const bars = 56;
+  for (let i = 0; i < bars; i++) {
+    const idx = Math.floor(Math.pow(i / bars, 1.7) * freq.length * 0.72);
+    const v = freq[idx] / 255;
+    const h = Math.max(2, v * (H - 26));
+    const hue = 265 - v * 90;
+    g.fillStyle = `hsl(${hue} 85% ${38 + v * 26}%)`;
+    g.fillRect(4 + i * ((W - 8) / bars), H - 14 - h, (W - 8) / bars - 2, h);
+  }
+  // waveform overlay
+  const td = new Uint8Array(an.fftSize);
+  an.getByteTimeDomainData(td);
+  g.strokeStyle = 'rgba(255,255,255,0.65)';
+  g.lineWidth = 1.4;
+  g.beginPath();
+  for (let i = 0; i < W; i++) {
+    const v = td[Math.floor(i / W * td.length)] / 255;
+    const y = 8 + (1 - v) * (H * 0.42);
+    if (i === 0) g.moveTo(i, y); else g.lineTo(i, y);
+  }
+  g.stroke();
+  // filter response overlay (the actual biquad response of LP2)
+  const dj = normalizeDj(state.dj);
+  if (dj.enabled && djFilterMapping(dj.filterX, dj.filterY).active) {
+    const n = 96;
+    const freqs = new Float32Array(n), mag = new Float32Array(n), ph = new Float32Array(n);
+    for (let i = 0; i < n; i++) freqs[i] = 20 * Math.pow(1000, i / (n - 1));
+    try {
+      djNodes.lp2.getFrequencyResponse(freqs, mag, ph);
+      const magH = new Float32Array(n);
+      djNodes.hp2.getFrequencyResponse(freqs, magH, ph);
+      g.strokeStyle = '#ffd166';
+      g.lineWidth = 2;
+      g.beginPath();
+      for (let i = 0; i < n; i++) {
+        const m = Math.min(1.4, mag[i] * magH[i]);
+        const x = 4 + (i / (n - 1)) * (W - 8);
+        const y = H - 14 - (m / 1.4) * (H - 26);
+        if (i === 0) g.moveTo(x, y); else g.lineTo(x, y);
+      }
+      g.stroke();
+    } catch {}
+  }
+  // beat dots + bar progress
+  const { phase, barBeat } = djBeatPhase();
+  for (let i = 0; i < 4; i++) {
+    g.beginPath();
+    g.arc(W - 76 + i * 18, 14, 6, 0, Math.PI * 2);
+    g.fillStyle = i === barBeat ? (i === 0 ? '#ff5d7a' : '#ffd166') : 'rgba(255,255,255,0.18)';
+    g.fill();
+  }
+  g.fillStyle = 'rgba(255,255,255,0.85)';
+  g.fillRect(4, H - 8, (W - 8) * ((barBeat + phase) / 4), 3);
+}
+let djFrameCount = 0;
+function djDisplayLoop() {
+  const modal = $('modal-dj');
+  if (!modal || modal.classList.contains('hidden')) { djDisplayRunning = false; return; }
+  djDrawDisplay();
+  djFrameCount++;
+  for (const no of [1, 2]) {
+    const d = djDecks[no];
+    const disc = $(`dj${no}-disc`);
+    if (disc && d.buffer) disc.style.transform = `rotate(${((djDeckPosition(no) / 1.8) * 360) % 360}deg)`;
+    if (d.scratching && performance.now() - d.lastMoveAt > 80) {
+      const eng = deckEngines[no];
+      if (eng && Math.abs(eng.scratchRate) > 0.02) { eng.scratchRate *= 0.55; eng.pushRate(); }
+    }
+  }
+  if (djFrameCount % 6 === 0) {
+    for (const no of [1, 2]) {
+      const d = djDecks[no];
+      const timeEl = $(`dj${no}-time`);
+      if (timeEl) timeEl.textContent = d.buffer ? `${djFmtTime(djDeckPosition(no))} / ${djFmtTime(d.buffer.duration)}` : '0:00 / 0:00';
+      const fill = $(`dj${no}-prog-fill`);
+      if (fill) fill.style.width = d.buffer ? `${Math.min(100, djDeckPosition(no) / d.buffer.duration * 100)}%` : '0%';
+    }
+  }
+  if (djFrameCount % 30 === 0) refreshDjMiniPads();
+  requestAnimationFrame(djDisplayLoop);
+}
+function startDjDisplay() {
+  if (djDisplayRunning) return;
+  djDisplayRunning = true;
+  requestAnimationFrame(djDisplayLoop);
+}
+
+// ---- XY pads ----
+function bindDjXyPad(padId, opts) {
+  const pad = $(padId);
+  if (!pad) return;
+  let pid = null;
+  const toNorm = (e) => {
+    const r = pad.getBoundingClientRect();
+    const nx = Math.min(1, Math.max(0, (e.clientX - r.left) / r.width));
+    const ny = Math.min(1, Math.max(0, (e.clientY - r.top) / r.height));
+    return { nx, ny };
+  };
+  pad.addEventListener('pointerdown', (e) => {
+    pid = e.pointerId;
+    pad.setPointerCapture(pid);
+    const { nx, ny } = toNorm(e);
+    opts.onDown && opts.onDown(nx, ny);
+  });
+  pad.addEventListener('pointermove', (e) => {
+    if (pid === null || e.pointerId !== pid) return;
+    const { nx, ny } = toNorm(e);
+    opts.onMove && opts.onMove(nx, ny);
+  });
+  const end = (e) => {
+    if (pid === null || e.pointerId !== pid) return;
+    pid = null;
+    opts.onUp && opts.onUp();
+  };
+  pad.addEventListener('pointerup', end);
+  pad.addEventListener('pointercancel', end);
+}
+function setDjPadDot(padId, dotId, nx, ny) {
+  const dot = $(dotId);
+  if (dot) { dot.style.left = `${nx * 100}%`; dot.style.top = `${ny * 100}%`; }
+}
+function syncDjUi() {
+  const dj = normalizeDj(state.dj);
+  const setT = (id, t) => { const el = $(id); if (el) el.textContent = t; };
+  const setV = (id, v) => { const el = $(id); if (el) el.value = v; };
+  setT('dj-bpm-val', String(Math.round(dj.bpm * 10) / 10));
+  setV('dj-bpm-slider', dj.bpm);
+  const onBtn = $('dj-enable');
+  if (onBtn) { onBtn.textContent = dj.enabled ? 'DJ ON' : 'DJ OFF'; onBtn.classList.toggle('on', dj.enabled); }
+  setT('dj-filter-val', (() => {
+    const m = djFilterMapping(dj.filterX, dj.filterY);
+    if (!m.active) return 'OPEN';
+    return dj.filterX > 0 ? `LP ${Math.round(m.lpFreq)}Hz Q${m.q.toFixed(1)}` : `HP ${Math.round(m.hpFreq)}Hz Q${m.q.toFixed(1)}`;
+  })());
+  setDjPadDot('dj-filter-pad', 'dj-filter-dot', (dj.filterX + 1) / 2, 1 - dj.filterY);
+  setT('dj-glitch-val', `${['', 'REPEAT', 'REVERSE', 'GATE'][dj.glitchMode]} ${DJ_DIVISIONS[dj.glitchDiv].label} · ${Math.round(dj.glitchMix * 100)}%`);
+  setDjPadDot('dj-glitch-pad', 'dj-glitch-dot', dj.glitchDiv / (DJ_DIVISIONS.length - 1), 1 - dj.glitchMix);
+  document.querySelectorAll('.dj-mode-btn').forEach((b) => {
+    b.classList.toggle('on', Number(b.dataset.mode) === dj.glitchMode);
+  });
+  const fh = $('dj-filter-hold'); if (fh) fh.checked = dj.filterHold;
+  const gh = $('dj-glitch-hold'); if (gh) gh.checked = dj.glitchHold;
+  const qz = $('dj-quantize'); if (qz) qz.checked = dj.quantize;
+  const ds = $('dj-delay-sync'); if (ds) ds.checked = dj.delaySync;
+  setV('dj-delay-div', dj.delayDiv);
+  setV('dj-delay-fb', dj.delayFeedback);
+  setV('dj-delay-mix', dj.delayMix);
+  setT('dj-delay-val', dj.delaySync
+    ? `${DJ_DELAY_DIVS[dj.delayDiv].label} = ${djDelaySeconds(dj.bpm, dj.delayDiv).toFixed(3)}s`
+    : `${dj.delayTime.toFixed(2)}s (手動)`);
+  const xfEl = $('dj-xfade'); if (xfEl && document.activeElement !== xfEl) xfEl.value = dj.xfade;
+  setV('dj-sync-target', dj.syncTarget);
+  setT('dj-xfade-val', dj.xfade === 0 ? 'CENTER' : (dj.xfade < 0 ? `DISC1 ${Math.round((1 + dj.xfade) * 100)}%` : `DISC2 ${Math.round((1 - dj.xfade) * 100)}%`));
+  setT('val-dj-delay-fb', `${Math.round(dj.delayFeedback * 100)}%`);
+  setT('val-dj-delay-mix', `${Math.round(dj.delayMix * 100)}%`);
+}
+
+// ===== Scratch engine (deck playback core) =====
+// Same playback logic in three hosts: AudioWorklet (best), ScriptProcessor
+// (file:// fallback), BufferSource (last resort, no scratch).
+class ScratchEngineCore {
+  constructor(sampleRate) {
+    this.sr = sampleRate;
+    this.left = null; this.right = null; this.len = 0; this.pos = 0;
+    this.loopOn = false; this.loopStart = 0; this.loopEnd = 0;
+  }
+  load(l, r) { this.left = l; this.right = r || l; this.len = l ? l.length : 0; this.pos = 0; }
+  readAt(buf, pos) {
+    const i0 = Math.floor(pos), frac = pos - i0;
+    const a = buf[Math.max(0, Math.min(this.len - 1, i0))];
+    const b = buf[Math.max(0, Math.min(this.len - 1, i0 + 1))];
+    return a + (b - a) * frac;
+  }
+  processBlock(outL, outR, rate, playing) {
+    for (let i = 0; i < outL.length; i++) {
+      if (!playing || !this.left || this.len < 2) { outL[i] = 0; outR[i] = 0; continue; }
+      outL[i] = this.readAt(this.left, this.pos);
+      outR[i] = this.readAt(this.right, this.pos);
+      this.pos += rate;
+      if (this.loopOn && this.loopEnd > this.loopStart + 16) {
+        if (rate >= 0 && this.pos >= this.loopEnd) this.pos = this.loopStart + (this.pos - this.loopEnd) % (this.loopEnd - this.loopStart);
+        else if (rate < 0 && this.pos < this.loopStart) this.pos = this.loopEnd - (this.loopStart - this.pos) % (this.loopEnd - this.loopStart);
+      }
+      if (this.pos >= this.len - 1) this.pos = this.len - 1;
+      if (this.pos < 0) this.pos = 0;
+    }
+  }
+}
+const deckEngines = { 1: null, 2: null };
+// Key lock relies on the browser's preservesPitch (support varies:
+// Chrome/Edge yes, Firefox via mozPreservesPitch, Safari historically no).
+let _keyLockSupportedCache = null;
+function keyLockSupported(ctx) {
+  if (_keyLockSupportedCache !== null) return _keyLockSupportedCache;
+  try {
+    const probe = ctx.createBufferSource();
+    _keyLockSupportedCache = ('preservesPitch' in probe) || ('mozPreservesPitch' in probe) || ('webkitPreservesPitch' in probe);
+  } catch { _keyLockSupportedCache = false; }
+  return _keyLockSupportedCache;
+}
+function createDeckEngine(no, destBus) {
+  const ctx = audioCtx;
+  const sr = ctx.sampleRate;
+  const eng = {
+    mode: 'none', tempoRate: 1, scratchRate: 1, playing: false, dur: 0,
+    pitchMode: 'vinyl',       // requested: 'vinyl' | 'key'
+    backend: 'scratch',       // active playback backend: 'scratch' | 'key'
+    _keySrc: null, _keyBasePos: 0, _keyStartedAt: 0, _dest: destBus,
+    _loopOn: false, _loopA: 0, _loopB: 0,
+    _repPos: 0, _repAt: 0, _pausedPos: 0, _buffer: null,
+    effRate() { return this.tempoRate * this.scratchRate; },
+    keySupported() { return keyLockSupported(ctx); },
+    effectivePitchMode() {
+      if (this.pitchMode !== 'key') return 'vinyl';
+      if (this.mode === 'source') return 'key'; // BufferSource IS the key path
+      return this.keySupported() ? 'key' : 'vinyl';
+    },
+    setPitchMode(m) {
+      const want = m === 'key' ? 'key' : 'vinyl';
+      if (this.pitchMode === want) return;
+      this.pitchMode = want;
+      if (!this.playing || !this._buffer) return;
+      // switch backend live, preserving position
+      const pos = this.getPos();
+      this._stopBackend();
+      this.backend = (this.effectivePitchMode() === 'key' && !djDecks[no].scratching) ? 'key' : 'scratch';
+      this._startBackend(pos);
+    },
+    _startBackend(pos) {
+      if (this.backend === 'key' && this.mode !== 'source') this._startKey(pos);
+      else if (this.mode === 'worklet') {
+        this.node.port.postMessage({ type: 'seek', pos: Math.floor(pos * sr) });
+        this._repPos = pos; this._repAt = ctx.currentTime;
+        this.node.parameters.get('playing').setValueAtTime(1, ctx.currentTime);
+      } else if (this.mode === 'script') {
+        this.core.pos = Math.floor(pos * sr); this._pausedPos = pos;
+      } else if (this.mode === 'source') {
+        this._startSrc(pos);
+      }
+    },
+    _stopBackend() {
+      if (this._keySrc) this._stopKey();
+      if (this.mode === 'worklet') this.node.parameters.get('playing').setValueAtTime(0, ctx.currentTime);
+      else if (this.mode === 'source') this._stopSrc();
+      // script mode: the audio callback checks backend/playing, nothing to stop
+    },
+    _startKey(pos) {
+      this._stopKey();
+      if (!this._buffer) return;
+      const src = ctx.createBufferSource();
+      src.buffer = this._buffer;
+      try { src.preservesPitch = true; } catch {}
+      try { if ('mozPreservesPitch' in src) src.mozPreservesPitch = true; } catch {}
+      try { if ('webkitPreservesPitch' in src) src.webkitPreservesPitch = true; } catch {}
+      const r = Math.min(4, Math.max(0.05, this.effRate()));
+      src.playbackRate.value = r;
+      if (this._loopOn && this._loopB > this._loopA + 0.01) {
+        src.loop = true; src.loopStart = this._loopA; src.loopEnd = this._loopB;
+      }
+      src.connect(this._dest);
+      this._keyBasePos = pos; this._keyStartedAt = ctx.currentTime;
+      try { src.start(ctx.currentTime, pos); } catch { return; }
+      this._keySrc = src;
+    },
+    _stopKey() {
+      if (this._keySrc) { try { this._keySrc.onended = null; this._keySrc.stop(); } catch {} try { this._keySrc.disconnect(); } catch {} this._keySrc = null; }
+    },
+    // Scratch takes over temporarily (vinyl behaviour) even in key mode.
+    enterScratch() {
+      if (this.backend === 'key' && this.playing) {
+        const pos = this.getPos();
+        this._stopKey();
+        this.backend = 'scratch';
+        this._startBackend(pos);
+      }
+    },
+    exitScratch() {
+      if (this.pitchMode === 'key' && this.effectivePitchMode() === 'key' && this.playing && this.backend === 'scratch') {
+        const pos = this.getPos();
+        this._stopBackend();
+        this.backend = 'key';
+        this._startBackend(pos);
+      }
+    },
+    load(buffer) {
+      this._stopKey();
+      this.backend = 'scratch';
+      this._buffer = buffer;
+      this.dur = buffer ? buffer.duration : 0;
+      this._repPos = 0; this._pausedPos = 0; this._repAt = ctx.currentTime;
+      if (this.mode === 'worklet') {
+        if (buffer) {
+          const left = buffer.getChannelData(0).slice(0);
+          const right = (buffer.numberOfChannels > 1 ? buffer.getChannelData(1) : buffer.getChannelData(0)).slice(0);
+          this.node.port.postMessage({ type: 'buffer', left, right }, [left.buffer, right.buffer]);
+        } else {
+          this.node.port.postMessage({ type: 'buffer', left: null, right: null });
+        }
+      } else if (this.mode === 'script') {
+        this.core.load(buffer ? buffer.getChannelData(0) : null, buffer && buffer.numberOfChannels > 1 ? buffer.getChannelData(1) : null);
+      } else if (this.mode === 'source') {
+        this._stopSrc(); this._basePos = 0; this._startedAt = ctx.currentTime;
+      }
+      this.setLoop(this._loopA, this._loopB, this._loopOn);
+    },
+    setLoop(a, b, on) {
+      this._loopA = a; this._loopB = b; this._loopOn = !!on;
+      if (this._keySrc) {
+        this._keySrc.loop = !!on;
+        if (on) { this._keySrc.loopStart = a; this._keySrc.loopEnd = b; }
+      }
+      if (this.mode === 'worklet') this.node.port.postMessage({ type: 'loop', on: !!on, start: Math.floor(a * sr), end: Math.floor(b * sr) });
+      else if (this.mode === 'script') { this.core.loopOn = !!on; this.core.loopStart = Math.floor(a * sr); this.core.loopEnd = Math.floor(b * sr); }
+      else if (this.mode === 'source' && this._src) { this._src.loop = !!on; if (on) { this._src.loopStart = a; this._src.loopEnd = b; } }
+    },
+    play() {
+      if (!this._buffer) return;
+      const pos = this.getPos();
+      this.backend = (this.effectivePitchMode() === 'key' && !(djDecks[no] && djDecks[no].scratching)) ? 'key' : 'scratch';
+      this.playing = true;
+      this._startBackend(pos);
+      if (this.mode === 'worklet' && this.backend === 'key') {
+        // keep the scratch worklet silent while the key source plays
+        this.node.parameters.get('playing').setValueAtTime(0, ctx.currentTime);
+        this._pausedPos = pos;
+      }
+    },
+    pause() {
+      const p = this.getPos();
+      this._stopBackend();
+      if (this.mode === 'worklet') this._pausedPos = p;
+      else if (this.mode === 'source') this._basePos = p;
+      else if (this.mode === 'script') { this._pausedPos = p; this.core.pos = Math.floor(p * sr); }
+      this.playing = false;
+    },
+    seek(sec) {
+      const v = Math.max(0, Math.min(this.dur || 0, sec));
+      if (this.playing && this.backend === 'key' && this.mode !== 'source') {
+        this._startKey(v); // BufferSource cannot seek: restart at position
+        return;
+      }
+      if (this.mode === 'worklet') {
+        this.node.port.postMessage({ type: 'seek', pos: Math.floor(v * sr) });
+        this._repPos = v; this._repAt = ctx.currentTime; this._pausedPos = v;
+      } else if (this.mode === 'script') {
+        this.core.pos = Math.floor(v * sr); this._pausedPos = v;
+      } else if (this.mode === 'source') {
+        this._basePos = v;
+        if (this.playing) this._startSrc(v);
+      }
+      if (!this.playing) this._pausedPos = v;
+    },
+    getPos() {
+      if (!this._buffer) return 0;
+      let pos;
+      if (this.backend === 'key' && this.mode !== 'source') {
+        pos = this.playing && this._keySrc
+          ? this._keyBasePos + (ctx.currentTime - this._keyStartedAt) * this.effRate()
+          : this._pausedPos;
+      }
+      else if (this.mode === 'script') pos = this.core.pos / sr;
+      else if (!this.playing) pos = (this.mode === 'source' ? this._basePos : this._pausedPos);
+      else if (this.mode === 'worklet') pos = this._repPos + (ctx.currentTime - this._repAt) * this.effRate();
+      else pos = this._basePos + (ctx.currentTime - this._startedAt) * this.effRate();
+      if (this._loopOn && this._loopB > this._loopA + 0.01 && pos >= this._loopB) {
+        pos = this._loopA + (pos - this._loopA) % (this._loopB - this._loopA);
+      }
+      return Math.max(0, Math.min(this.dur || 0, pos));
+    },
+    pushRate() {
+      const r = Math.min(4, Math.max(-4, this.effRate()));
+      if (this.backend === 'key' && this.mode !== 'source') {
+        if (this._keySrc) {
+          this._keyBasePos = this.getPos(); this._keyStartedAt = ctx.currentTime;
+          this._keySrc.playbackRate.setTargetAtTime(Math.min(4, Math.max(0.05, r)), ctx.currentTime, 0.03);
+        }
+        return;
+      }
+      if (this.mode === 'worklet') {
+        this.node.parameters.get('rate').setTargetAtTime(r, ctx.currentTime, 0.012);
+        this._repPos = this.getPos(); this._repAt = ctx.currentTime;
+      } else if (this.mode === 'source' && this.playing && this._src) {
+        this._basePos = this.getPos(); this._startedAt = ctx.currentTime;
+        this._src.playbackRate.setTargetAtTime(Math.max(0.05, r), ctx.currentTime, 0.03);
+      }
+      // script mode reads effRate() every block: nothing to push
+    },
+    // source-mode helpers
+    _src: null, _basePos: 0, _startedAt: 0,
+    _startSrc(pos) {
+      this._stopSrc();
+      if (!this._buffer) return;
+      const src = ctx.createBufferSource();
+      src.buffer = this._buffer;
+      if (this.pitchMode === 'key') {
+        try { src.preservesPitch = true; } catch {}
+        try { if ('mozPreservesPitch' in src) src.mozPreservesPitch = true; } catch {}
+        try { if ('webkitPreservesPitch' in src) src.webkitPreservesPitch = true; } catch {}
+      }
+      const r = Math.max(0.05, this.effRate());
+      src.playbackRate.value = r;
+      if (this._loopOn) { src.loop = true; src.loopStart = this._loopA; src.loopEnd = this._loopB; }
+      src.connect(destBus);
+      this._basePos = pos; this._startedAt = ctx.currentTime;
+      if (this._loopOn) src.start(ctx.currentTime, pos);
+      else src.start(ctx.currentTime, pos, Math.max(0.05, (this.dur - pos) / r));
+      this._src = src;
+    },
+    _stopSrc() {
+      if (this._src) { try { this._src.onended = null; this._src.stop(); } catch {} try { this._src.disconnect(); } catch {} this._src = null; }
+    }
+  };
+  if (workletLoaded) {
+    try {
+      const node = new AudioWorkletNode(ctx, 'cuepad-scratch', { numberOfInputs: 0, numberOfOutputs: 1, outputChannelCount: [2] });
+      node.connect(destBus);
+      eng.mode = 'worklet'; eng.node = node;
+      node.port.onmessage = (e) => {
+        if (e.data && e.data.type === 'pos') { eng._repPos = e.data.pos / sr; eng._repAt = ctx.currentTime; }
+      };
+      return eng;
+    } catch {}
+  }
+  if (ctx.createScriptProcessor) {
+    try {
+      const core = new ScratchEngineCore(sr);
+      const node = ctx.createScriptProcessor(1024, 1, 2);
+      const silence = ctx.createBufferSource();
+      silence.buffer = ctx.createBuffer(1, sr, sr);
+      silence.loop = true;
+      const sg = ctx.createGain(); sg.gain.value = 0;
+      silence.connect(sg); sg.connect(node); silence.start();
+      node.onaudioprocess = (e) => {
+        const outL = e.outputBuffer.getChannelData(0);
+        const outR = e.outputBuffer.numberOfChannels > 1 ? e.outputBuffer.getChannelData(1) : outL;
+        core.processBlock(outL, outR, Math.min(4, Math.max(-4, eng.effRate())), eng.playing && eng.backend === 'scratch');
+      };
+      node.connect(destBus);
+      eng.mode = 'script'; eng.node = node; eng.core = core;
+      return eng;
+    } catch {}
+  }
+  eng.mode = 'source';
+  return eng;
+}
+function handleDeckEnded(no) {
+  const d = djDecks[no];
+  const eng = deckEngines[no];
+  d.playing = false;
+  if (eng) { eng.pause(); eng.seek(0); }
+  d.offset = 0;
+  const list = djDeckTracks(no);
+  const idx = list.findIndex((t) => t.id === d.trackId);
+  if (idx >= 0 && idx + 1 < list.length) { loadDjTrack(no, list[idx + 1].id, true); return; }
+  renderDjDecks();
+}
+let deckWatchStarted = false;
+function startDeckWatch() {
+  if (deckWatchStarted) return;
+  deckWatchStarted = true;
+  setInterval(() => {
+    for (const no of [1, 2]) {
+      const d = djDecks[no];
+      const eng = deckEngines[no];
+      if (!d.playing || !eng || !d.buffer) continue;
+      const tr = djDeckTrack(no);
+      const loopOn = !!(tr && tr.loopB > tr.loopA + 0.01);
+      if (!loopOn && eng.getPos() >= d.buffer.duration - 0.08) handleDeckEnded(no);
+    }
+  }, 250);
+}
+
+// ===== DJ decks (DISC1 / DISC2, padモードとは別枠の再生リスト) =====
+const djDecks = {
+  1: { buffer: null, trackId: null, offset: 0, playing: false, scratching: false, scratchRate: 1, lastPointerAngle: 0, lastMoveAt: 0, wasPlayingBeforeScratch: false },
+  2: { buffer: null, trackId: null, offset: 0, playing: false, scratching: false, scratchRate: 1, lastPointerAngle: 0, lastMoveAt: 0, wasPlayingBeforeScratch: false }
+};
+function djEsc(t) { return String(t).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c])); }
+function djFmtTime(sec) {
+  if (!isFinite(sec) || sec < 0) sec = 0;
+  const m = Math.floor(sec / 60), ss = Math.floor(sec % 60);
+  return `${m}:${String(ss).padStart(2, '0')}`;
+}
+function djDeckTabIdx(no) { const dj = normalizeDj(state.dj); return no === 1 ? dj.deck1Tab : dj.deck2Tab; }
+function djDeckLib(no) { state.djLib = normalizeDjLib(state.djLib); return no === 1 ? state.djLib.disc1 : state.djLib.disc2; }
+function djDeckTracks(no) { return djDeckLib(no).tabs[djDeckTabIdx(no)].tracks; }
+function djDeckTrack(no) {
+  const id = djDecks[no].trackId;
+  if (!id) return null;
+  for (const tab of djDeckLib(no).tabs) {
+    const tr = tab.tracks.find((t) => t.id === id);
+    if (tr) return tr;
+  }
+  return null;
+}
+function djDeckPosition(no) {
+  const d = djDecks[no];
+  if (!d.buffer) return 0;
+  const eng = deckEngines[no];
+  if (eng) return eng.getPos();
+  return Math.min(d.offset, d.buffer.duration);
+}
+function djStopDeck(no) {
+  const d = djDecks[no];
+  const eng = deckEngines[no];
+  if (eng) eng.pause();
+  d.playing = false;
+}
+
+async function loadDjTrack(no, trackId, autoplay = false) {
+  await ensureAudio();
+  djStopDeck(no);
+  const d = djDecks[no];
+  const buffer = await getDecodedBuffer('dj_' + trackId);
+  if (!buffer) { uiAlert('音声データが見つかりませんでした'); return; }
+  d.buffer = buffer;
+  d.trackId = trackId;
+  const tr = djDeckTrack(no);
+  const eng = deckEngines[no];
+  if (eng) {
+    eng.setLoop(tr ? tr.loopA : 0, tr ? tr.loopB : 0, !!(tr && tr.loopB > tr.loopA + 0.01));
+    eng.load(buffer);
+    eng.setLoop(tr ? tr.loopA : 0, tr ? tr.loopB : 0, !!(tr && tr.loopB > tr.loopA + 0.01));
+  }
+  d.offset = tr && tr.loopA > 0 ? tr.loopA : 0;
+  if (eng) eng.seek(d.offset);
+  applyDjSync();
+  if (autoplay) playDjDeck(no);
+  renderDjDecks();
+}
+function playDjDeck(no) {
+  const d = djDecks[no];
+  const eng = deckEngines[no];
+  if (!d.buffer || !audioCtx || !eng) return;
+  const tr = djDeckTrack(no);
+  eng.setLoop(tr ? tr.loopA : 0, tr ? tr.loopB : 0, !!(tr && tr.loopB > tr.loopA + 0.01));
+  if (eng.getPos() >= d.buffer.duration - 0.08) eng.seek(tr && tr.loopA > 0 ? tr.loopA : 0);
+  eng.play();
+  d.playing = true;
+  renderDjDecks();
+}
+function pauseDjDeck(no) {
+  const d = djDecks[no];
+  if (!d.playing) return;
+  d.offset = djDeckPosition(no);
+  djStopDeck(no);
+  renderDjDecks();
+}
+function cueDjDeck(no) {
+  const d = djDecks[no];
+  const tr = djDeckTrack(no);
+  d.offset = tr && tr.loopA > 0 ? tr.loopA : 0;
+  const eng = deckEngines[no];
+  if (eng) eng.seek(d.offset);
+  renderDjDecks();
+}
+function setDjAB(no, which) {
+  const tr = djDeckTrack(no);
+  if (!tr) return;
+  const pos = Math.round(djDeckPosition(no) * 100) / 100;
+  if (which === 'A') {
+    tr.loopA = pos;
+    if (tr.loopB && tr.loopB <= tr.loopA) tr.loopB = 0;
+  } else {
+    tr.loopB = pos;
+    if (tr.loopB <= tr.loopA + 0.05) tr.loopB = tr.loopA + 0.05;
+  }
+  const eng = deckEngines[no];
+  if (eng) eng.setLoop(tr.loopA, tr.loopB, tr.loopB > tr.loopA + 0.01);
+  saveMeta();
+  renderDjDecks();
+}
+function clearDjAB(no) {
+  const tr = djDeckTrack(no);
+  if (!tr) return;
+  tr.loopA = 0; tr.loopB = 0;
+  const eng = deckEngines[no];
+  if (eng) eng.setLoop(0, 0, false);
+  saveMeta();
+  renderDjDecks();
+}
+function estimateBpmFromBuffer(buffer) {
+  const maxLen = Math.floor(buffer.sampleRate * 90);
+  const len = Math.min(buffer.length, maxLen);
+  const start = Math.max(0, Math.floor((buffer.length - len) / 2));
+  const mono = new Float32Array(len);
+  const ch0 = buffer.getChannelData(0);
+  const ch1 = buffer.numberOfChannels > 1 ? buffer.getChannelData(1) : ch0;
+  for (let i = 0; i < len; i++) mono[i] = (ch0[start + i] + ch1[start + i]) * 0.5;
+  return estimateBpmFromMono(mono, buffer.sampleRate);
+}
+async function addDjTracks(no, files) {
+  if (!files || !files.length) return;
+  await ensureAudio();
+  const list = djDeckTracks(no);
+  for (const file of files) {
+    try {
+      const arrBuf = await file.arrayBuffer();
+      const id = `trk_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
+      await dbSet('audio', 'dj_' + id, arrBuf);
+      const buf = await audioCtx.decodeAudioData(arrBuf.slice(0));
+      bufferCache.set('dj_' + id, buf);
+      const tr = { id, name: file.name.replace(/\.[^.]+$/, ''), duration: Math.round(buf.duration * 10) / 10, bpm: 0, loopA: 0, loopB: 0 };
+      list.push(tr);
+      renderDjDecks();
+      // background BPM estimate (does not touch the global BPM until asked)
+      setTimeout(() => {
+        try { const est = estimateBpmFromBuffer(buf); if (est.bpm > 0) { tr.bpm = est.bpm; saveMeta(); applyDjSync(); renderDjDecks(); } } catch {}
+      }, 30);
+    } catch (e) {
+      uiAlert('読み込めないファイルがありました: ' + file.name);
+    }
+  }
+  saveMeta();
+  renderDjDecks();
+}
+async function estimateDjDeckBpm(no, applyGlobal = true) {
+  const d = djDecks[no];
+  const tr = djDeckTrack(no);
+  if (!d.buffer || !tr) return;
+  const est = estimateBpmFromBuffer(d.buffer);
+  if (est.bpm > 0) {
+    tr.bpm = est.bpm;
+    if (applyGlobal) {
+      state.dj = normalizeDj(state.dj);
+      state.dj.bpm = est.bpm;
+      applyDjParams();
+    }
+    saveMeta();
+  } else {
+    uiAlert('BPMを推定できませんでした（無音に近い／拍が弱い素材かもしれません）');
+  }
+  renderDjDecks();
+}
+function renderDjDecks() {
+  state.djLib = normalizeDjLib(state.djLib);
+  for (const no of [1, 2]) {
+    const tabsEl = $(`dj${no}-tabs`);
+    const listEl = $(`dj${no}-list`);
+    if (!tabsEl || !listEl) continue;
+    const cur = djDeckTabIdx(no);
+    tabsEl.innerHTML = djDeckLib(no).tabs.map((t, i) =>
+      `<button class="dj-list-tab ${i === cur ? 'on' : ''}" data-deck="${no}" data-tab="${i}">${djEsc(t.name)} (${t.tracks.length})</button>`).join('');
+    tabsEl.querySelectorAll('.dj-list-tab').forEach((b) => {
+      b.onclick = () => {
+        state.dj = normalizeDj(state.dj);
+        if (no === 1) state.dj.deck1Tab = Number(b.dataset.tab); else state.dj.deck2Tab = Number(b.dataset.tab);
+        saveMeta(); renderDjDecks();
+      };
+    });
+    const tracks = djDeckTracks(no);
+    const d = djDecks[no];
+    listEl.innerHTML = tracks.length ? tracks.map((t, i) =>
+      `<div class="dj-track ${t.id === d.trackId ? 'loaded' : ''}" data-id="${t.id}">
+        <span class="dj-track-name">${i + 1}. ${djEsc(t.name)}</span>
+        <span class="dj-track-meta">${djFmtTime(t.duration)}${t.bpm ? ` · ${t.bpm}bpm` : ''}${t.loopB > t.loopA ? ` · A-B ${djFmtTime(t.loopA)}–${djFmtTime(t.loopB)}` : ''}</span>
+        <button class="btn-mini dj-track-del" data-id="${t.id}" title="削除">✕</button>
+      </div>`).join('')
+      : '<div class="dj-track-empty">曲がありません。「＋曲追加」から音声ファイルを選んでください。</div>';
+    listEl.querySelectorAll('.dj-track').forEach((row) => {
+      row.onclick = (e) => {
+        if (e.target.classList.contains('dj-track-del')) return;
+        loadDjTrack(no, row.dataset.id, djDecks[no].playing);
+      };
+    });
+    listEl.querySelectorAll('.dj-track-del').forEach((b) => {
+      b.onclick = async () => {
+        const id = b.dataset.id;
+        const tab = djDeckLib(no).tabs[djDeckTabIdx(no)];
+        tab.tracks = tab.tracks.filter((t) => t.id !== id);
+        if (djDecks[no].trackId === id) { djStopDeck(no); djDecks[no].trackId = null; djDecks[no].buffer = null; const _e = deckEngines[no]; if (_e) _e.load(null); }
+        bufferCache.delete('dj_' + id);
+        await dbDel('audio', 'dj_' + id);
+        saveMeta(); renderDjDecks();
+      };
+    });
+    const nowEl = $(`dj${no}-now`);
+    const tr = djDeckTrack(no);
+    if (nowEl) nowEl.textContent = tr ? `${tr.name}${tr.bpm ? ` (${tr.bpm} BPM)` : ''}` : '未ロード';
+    const playBtn = $(`dj${no}-play`);
+    if (playBtn) playBtn.textContent = d.playing ? '⏸ 一時停止' : '▶ 再生';
+    const abEl = $(`dj${no}-ab-info`);
+    if (abEl) abEl.textContent = tr && tr.loopB > tr.loopA ? `A ${djFmtTime(tr.loopA)} → B ${djFmtTime(tr.loopB)}（ループ中）` : (tr && tr.loopA ? `A ${djFmtTime(tr.loopA)}（B未設定）` : 'A-B 未設定');
+  }
+}
+function renderDjMiniPads() {
+  const wrap = $('dj-minipads');
+  if (!wrap) return;
+  wrap.innerHTML = '';
+  const pads = state.tabs[state.activeTab]?.pads || [];
+  pads.forEach((pad, i) => {
+    const b = uiDoc().createElement('button');
+    b.className = 'dj-minipad';
+    b.dataset.idx = i;
+    b.textContent = pad.name || `Pad ${i + 1}`;
+    b.onclick = async () => { await ensureAudio(); togglePad(pad); };
+    wrap.appendChild(b);
+  });
+}
+function refreshDjMiniPads() {
+  const wrap = $('dj-minipads');
+  if (!wrap) return;
+  const pads = state.tabs[state.activeTab]?.pads || [];
+  wrap.querySelectorAll('.dj-minipad').forEach((b, i) => {
+    const pad = pads[i];
+    if (!pad) return;
+    b.textContent = pad.hasAudio ? (pad.name || `Pad ${i + 1}`) : `${pad.name || `Pad ${i + 1}`} (空)`;
+    b.classList.toggle('on', activeVoices.has(pad.id));
+    b.classList.toggle('empty', !pad.hasAudio);
+  });
+}
+function bindDjDisc(no) {
+  const el = $(`dj${no}-disc`);
+  if (!el) return;
+  let pid = null;
+  const angleOf = (e) => {
+    const r = el.getBoundingClientRect();
+    return Math.atan2(e.clientY - (r.top + r.height / 2), e.clientX - (r.left + r.width / 2));
+  };
+  el.addEventListener('pointerdown', async (e) => {
+    await ensureAudio();
+    const d = djDecks[no], eng = deckEngines[no];
+    if (!eng || !d.buffer) return;
+    pid = e.pointerId;
+    try { el.setPointerCapture(pid); } catch {}
+    d.scratching = true;
+    eng.enterScratch(); // key-lock decks scratch with the vinyl engine
+    d.wasPlayingBeforeScratch = d.playing;
+    d.lastPointerAngle = angleOf(e);
+    d.lastMoveAt = performance.now();
+    eng.scratchRate = 0;
+    eng.pushRate();
+    if (!d.playing) eng.play(); // cue-scratch audition while paused
+    el.classList.add('grabbing');
+  });
+  el.addEventListener('pointermove', (e) => {
+    if (pid === null || e.pointerId !== pid) return;
+    const d = djDecks[no], eng = deckEngines[no];
+    if (!eng) return;
+    const now = performance.now();
+    const a = angleOf(e);
+    let delta = a - d.lastPointerAngle;
+    while (delta > Math.PI) delta -= 2 * Math.PI;
+    while (delta < -Math.PI) delta += 2 * Math.PI;
+    const dt = Math.max(1, now - d.lastMoveAt) / 1000;
+    const revPerSec = (delta / (2 * Math.PI)) / dt;
+    const target = Math.max(-4, Math.min(4, revPerSec / (1 / 1.8)));
+    eng.scratchRate = eng.scratchRate * 0.45 + target * 0.55;
+    eng.pushRate();
+    d.lastPointerAngle = a;
+    d.lastMoveAt = now;
+  });
+  const end = (e) => {
+    if (pid === null || e.pointerId !== pid) return;
+    pid = null;
+    const d = djDecks[no], eng = deckEngines[no];
+    d.scratching = false;
+    el.classList.remove('grabbing');
+    if (eng) {
+      eng.scratchRate = 1;
+      eng.pushRate();
+      if (!d.wasPlayingBeforeScratch) { d.offset = eng.getPos(); eng.pause(); }
+      else eng.exitScratch(); // back to key-lock playback if that mode is on
+    }
+  };
+  el.addEventListener('pointerup', end);
+  el.addEventListener('pointercancel', end);
+}
+// Full-screen / landscape turntable layout toggle. Fullscreen and
+// orientation lock are best-effort: if the browser rejects them the
+// .dj-wide class alone still switches to the turntable layout.
+let djWideOn = false;
+async function toggleDjLayout() {
+  const modal = $('modal-dj');
+  const card = modal ? modal.querySelector('.dj-card') : null;
+  djWideOn = !djWideOn;
+  if (card) card.classList.toggle('dj-wide', djWideOn);
+  if (modal) modal.classList.toggle('dj-wide', djWideOn);
+  const btn = $('dj-layout-btn');
+  if (btn) btn.textContent = djWideOn ? '📱 通常レイアウト' : '🖥 横長/全画面';
+  if (djWideOn) {
+    try { if (modal && modal.requestFullscreen && !document.fullscreenElement) await modal.requestFullscreen(); } catch {}
+    try { if (screen.orientation && screen.orientation.lock) await screen.orientation.lock('landscape'); } catch {}
+  } else {
+    try { if (document.fullscreenElement) await document.exitFullscreen(); } catch {}
+    try { if (screen.orientation && screen.orientation.unlock) screen.orientation.unlock(); } catch {}
+  }
+}
+function bindDjDeckEvents() {
+  const syncTargetEl = $('dj-sync-target');
+  if (syncTargetEl) syncTargetEl.onchange = (e) => {
+    state.dj = normalizeDj(state.dj);
+    state.dj.syncTarget = e.target.value;
+    applyDjParams(); saveMeta();
+  };
+  for (const no of [1, 2]) {
+    bindDjDisc(no);
+    const syncBtn = $(`dj${no}-sync`);
+    if (syncBtn) syncBtn.onclick = async () => {
+      await ensureAudio();
+      state.dj = normalizeDj(state.dj);
+      if (no === 1) state.dj.syncDeck1 = !state.dj.syncDeck1; else state.dj.syncDeck2 = !state.dj.syncDeck2;
+      applyDjParams(); saveMeta();
+    };
+    $(`dj${no}-play`).onclick = async () => {
+      await ensureAudio();
+      const d = djDecks[no];
+      if (d.playing) pauseDjDeck(no);
+      else if (d.buffer) playDjDeck(no);
+      else { const t = djDeckTracks(no)[0]; if (t) loadDjTrack(no, t.id, true); }
+    };
+    $(`dj${no}-cue`).onclick = () => cueDjDeck(no);
+    $(`dj${no}-a`).onclick = () => setDjAB(no, 'A');
+    $(`dj${no}-b`).onclick = () => setDjAB(no, 'B');
+    $(`dj${no}-ab-clear`).onclick = () => clearDjAB(no);
+    $(`dj${no}-bpm`).onclick = () => estimateDjDeckBpm(no, true);
+    $(`dj${no}-add`).onclick = () => $(`dj${no}-file`).click();
+    $(`dj${no}-file`).onchange = async (e) => { await addDjTracks(no, [...e.target.files]); e.target.value = ''; };
+  }
+  const alignBtn = $('dj-beat-align');
+  if (alignBtn) alignBtn.onclick = async () => { await ensureAudio(); beatAlignDecks(); };
+  const layoutBtn = $('dj-layout-btn');
+  if (layoutBtn) layoutBtn.onclick = () => toggleDjLayout();
+  document.querySelectorAll('.dj-factor-btn').forEach((fb) => {
+    fb.onclick = async () => {
+      await ensureAudio();
+      state.dj = normalizeDj(state.dj);
+      const no = Number(fb.dataset.deck), f = Number(fb.dataset.factor);
+      if (no === 1) state.dj.syncFactor1 = f; else state.dj.syncFactor2 = f;
+      applyDjParams(); saveMeta();
+    };
+  });
+  for (const no of [1, 2]) {
+    const pm = $(`dj${no}-pitch-mode`);
+    if (pm) pm.onclick = async () => {
+      await ensureAudio();
+      state.dj = normalizeDj(state.dj);
+      const cur = no === 1 ? state.dj.pitchMode1 : state.dj.pitchMode2;
+      const next = cur === 'key' ? 'vinyl' : 'key';
+      if (no === 1) state.dj.pitchMode1 = next; else state.dj.pitchMode2 = next;
+      applyDjParams(); saveMeta();
+    };
+  }
+  const xf = $('dj-xfade');
+  if (xf) xf.oninput = (e) => {
+    state.dj = normalizeDj(state.dj);
+    state.dj.xfade = parseFloat(e.target.value);
+    applyDjParams();
+  };
+  if (xf) xf.onchange = () => saveMeta();
+  const xc = $('dj-xfade-center');
+  if (xc) xc.onclick = () => {
+    state.dj = normalizeDj(state.dj);
+    state.dj.xfade = 0;
+    if (xf) xf.value = 0;
+    applyDjParams(); saveMeta();
+  };
+}
+
+
+function bindDjEvents() {
+  bindDjDeckEvents();
+  const upd = (fn) => { state.dj = normalizeDj(state.dj); fn(state.dj); applyDjParams(); saveMeta(); };
+  $('dj-enable').onclick = async () => { await ensureAudio(); upd((dj) => { dj.enabled = !dj.enabled; if (dj.enabled) djResetBeat(); }); };
+  $('dj-tap').onclick = async () => { await ensureAudio(); djTapTempo(); };
+  $('dj-beat-reset').onclick = async () => { await ensureAudio(); djResetBeat(); };
+  $('dj-bpm-slider').oninput = (e) => upd((dj) => { dj.bpm = parseFloat(e.target.value); });
+  $('dj-bpm-minus').onclick = () => upd((dj) => { dj.bpm = Math.max(50, dj.bpm - 1); });
+  $('dj-bpm-plus').onclick = () => upd((dj) => { dj.bpm = Math.min(220, dj.bpm + 1); });
+  document.querySelectorAll('.dj-mode-btn').forEach((b) => {
+    b.onclick = async () => { await ensureAudio(); upd((dj) => { dj.glitchMode = Number(b.dataset.mode); }); };
+  });
+  $('dj-filter-hold').onchange = (e) => upd((dj) => { dj.filterHold = e.target.checked; });
+  $('dj-glitch-hold').onchange = (e) => upd((dj) => { dj.glitchHold = e.target.checked; });
+  $('dj-quantize').onchange = (e) => upd((dj) => { dj.quantize = e.target.checked; });
+  $('dj-delay-sync').onchange = (e) => upd((dj) => { dj.delaySync = e.target.checked; });
+  $('dj-delay-div').onchange = (e) => upd((dj) => { dj.delayDiv = parseInt(e.target.value, 10); });
+  $('dj-delay-fb').oninput = (e) => upd((dj) => { dj.delayFeedback = parseFloat(e.target.value); });
+  $('dj-delay-mix').oninput = (e) => upd((dj) => { dj.delayMix = parseFloat(e.target.value); });
+
+  const applyFilterTouch = (nx, ny) => upd((dj) => {
+    dj.filterX = nx * 2 - 1;
+    dj.filterY = 1 - ny;
+    if (!dj.enabled) dj.enabled = true;
+  });
+  bindDjXyPad('dj-filter-pad', {
+    onDown: async (nx, ny) => { await ensureAudio(); applyFilterTouch(nx, ny); },
+    onMove: applyFilterTouch,
+    onUp: () => { const dj = normalizeDj(state.dj); if (!dj.filterHold) upd((d) => { d.filterX = 0; }); }
+  });
+  const applyGlitchTouch = (nx, ny) => {
+    state.dj = normalizeDj(state.dj);
+    state.dj.glitchDiv = Math.round(nx * (DJ_DIVISIONS.length - 1));
+    state.dj.glitchMix = 1 - ny;
+    applyDjParams();
+  };
+  bindDjXyPad('dj-glitch-pad', {
+    onDown: async (nx, ny) => { await ensureAudio(); state.dj = normalizeDj(state.dj); if (!state.dj.enabled) { state.dj.enabled = true; applyDjParams(); } applyGlitchTouch(nx, ny); setDjGlitchActive(true); },
+    onMove: (nx, ny) => { applyGlitchTouch(nx, ny); },
+    onUp: () => { const dj = normalizeDj(state.dj); if (!dj.glitchHold) { setDjGlitchActive(false); saveMeta(); } }
+  });
+}
+
+// ===== 12. FXモーダル =====
 let currentFxTarget = 'mic';
 
 function getTargetFxObj() {
@@ -2526,6 +4481,7 @@ function getTargetFxObj() {
 }
 
 function applyCurrentTargetFxRealtime(rewireOrder = false) {
+  setTimeout(refreshOrbitTimer, 0);
   const fx = getTargetFxObj();
   if (currentFxTarget === 'mic') {
     if (micFxChain) {
@@ -2626,6 +4582,35 @@ function syncFxUiFromState() {
   $('val-delay-mix').textContent = `${Math.round(fx.delayMix * 100)}%`;
   $('val-reverb-mix').textContent = `${Math.round(fx.reverbMix * 100)}%`;
 
+  // --- v2 controls (guarded: older cached HTML without these ids is ignored) ---
+  const setV = (id, v) => { const el = $(id); if (el) el.value = v; };
+  const setT = (id, t) => { const el = $(id); if (el) el.textContent = t; };
+  setV('fx-eq-lowmid-freq', fx.eqLowMidFreq ?? 400); setV('fx-eq-lowmid', fx.eqLowMid ?? 0);
+  setV('fx-eq-highmid-freq', fx.eqHighMidFreq ?? 2500); setV('fx-eq-highmid', fx.eqHighMid ?? 0);
+  setV('fx-comp-knee', fx.compKnee ?? 18); setV('fx-comp-attack', fx.compAttack ?? 0.01);
+  setV('fx-comp-release', fx.compRelease ?? 0.24); setV('fx-comp-makeup', fx.compMakeup ?? 0);
+  setV('fx-delay-feedback', fx.delayFeedback ?? 0.35); setV('fx-delay-damping', fx.delayDamping ?? 6500);
+  setV('fx-reverb-predelay', fx.reverbPredelay ?? 0.02); setV('fx-reverb-damping', fx.reverbDamping ?? 0.55);
+  setT('val-eq-lowmid-freq', `${fx.eqLowMidFreq ?? 400}Hz`); setT('val-eq-lowmid', `${fx.eqLowMid ?? 0}dB`);
+  setT('val-eq-highmid-freq', `${fx.eqHighMidFreq ?? 2500}Hz`); setT('val-eq-highmid', `${fx.eqHighMid ?? 0}dB`);
+  setT('val-comp-knee', `${fx.compKnee ?? 18}dB`); setT('val-comp-attack', `${Math.round((fx.compAttack ?? 0.01) * 1000)}ms`);
+  setT('val-comp-release', `${Math.round((fx.compRelease ?? 0.24) * 1000)}ms`); setT('val-comp-makeup', `${fx.compMakeup ?? 0}dB`);
+  setT('val-delay-feedback', `${Math.round((fx.delayFeedback ?? 0.35) * 100)}%`); setT('val-delay-damping', `${fx.delayDamping ?? 6500}Hz`);
+  setT('val-reverb-predelay', `${Math.round((fx.reverbPredelay ?? 0.02) * 1000)}ms`); setT('val-reverb-damping', `${Math.round((fx.reverbDamping ?? 0.55) * 100)}%`);
+  // binaural
+  const binEn = $('fx-bin-enable'); if (binEn) binEn.checked = fx.binEnabled ?? true;
+  setV('fx-bin-mode', fx.binMode || 'hrtf');
+  setV('fx-bin-azimuth', fx.binAzimuth ?? 0); setV('fx-bin-elevation', fx.binElevation ?? 0);
+  setV('fx-bin-distance', fx.binDistance ?? 1.2); setV('fx-bin-room', fx.binRoom ?? 0.25);
+  setV('fx-bin-crossfeed', fx.binCrossfeed ?? 0.35); setV('fx-bin-orbit', fx.binOrbit ?? 0);
+  setV('fx-bin-head', fx.binHeadScale ?? 1.0);
+  setT('val-bin-azimuth', `${fx.binAzimuth ?? 0}°`); setT('val-bin-elevation', `${fx.binElevation ?? 0}°`);
+  setT('val-bin-distance', `${(fx.binDistance ?? 1.2)}m`); setT('val-bin-room', `${Math.round((fx.binRoom ?? 0.25) * 100)}%`);
+  setT('val-bin-crossfeed', `${Math.round((fx.binCrossfeed ?? 0.35) * 100)}%`); setT('val-bin-orbit', `${fx.binOrbit ?? 0}°/s`);
+  setT('val-bin-head', `${(fx.binHeadScale ?? 1).toFixed(2)}x`);
+  const acc = $('fx-accel-status');
+  if (acc && !acc.dataset.done) { acc.dataset.done = '1'; acc.textContent = detectAccelCapabilities().summary; }
+
   renderFxOrderFlow();
   $('btn-mic-fx-toggle').classList.toggle('on', state.micFx.enabled);
 }
@@ -2638,10 +4623,21 @@ function bindFxEvents() {
     ['fx-comp-thresh', 'compThresh'], ['fx-comp-ratio', 'compRatio'],
     ['fx-dist', 'dist'], ['fx-bit-depth', 'bitDepth'], ['fx-bit-rate', 'bitRate'],
     ['fx-pitch', 'pitch'], ['fx-formant', 'formant'],
-    ['fx-delay-time', 'delayTime'], ['fx-delay-mix', 'delayMix'], ['fx-reverb-mix', 'reverbMix']
+    ['fx-delay-time', 'delayTime'], ['fx-delay-mix', 'delayMix'], ['fx-reverb-mix', 'reverbMix'],
+    ['fx-eq-lowmid-freq', 'eqLowMidFreq'], ['fx-eq-lowmid', 'eqLowMid'],
+    ['fx-eq-highmid-freq', 'eqHighMidFreq'], ['fx-eq-highmid', 'eqHighMid'],
+    ['fx-comp-knee', 'compKnee'], ['fx-comp-attack', 'compAttack'],
+    ['fx-comp-release', 'compRelease'], ['fx-comp-makeup', 'compMakeup'],
+    ['fx-delay-feedback', 'delayFeedback'], ['fx-delay-damping', 'delayDamping'],
+    ['fx-reverb-predelay', 'reverbPredelay'], ['fx-reverb-damping', 'reverbDamping'],
+    ['fx-bin-azimuth', 'binAzimuth'], ['fx-bin-elevation', 'binElevation'],
+    ['fx-bin-distance', 'binDistance'], ['fx-bin-room', 'binRoom'],
+    ['fx-bin-crossfeed', 'binCrossfeed'], ['fx-bin-orbit', 'binOrbit'],
+    ['fx-bin-head', 'binHeadScale']
   ];
   map.forEach(([id, key]) => {
-    $(id).oninput = async (e) => {
+    const el = $(id); if (!el) return;
+    el.oninput = async (e) => {
       await ensureAudio();
       const fx = getTargetFxObj();
       fx[key] = parseFloat(e.target.value);
@@ -2650,6 +4646,23 @@ function bindFxEvents() {
       saveMeta();
     };
   });
+  const binModeEl = $('fx-bin-mode');
+  if (binModeEl) binModeEl.onchange = async (e) => {
+    await ensureAudio();
+    const fx = getTargetFxObj();
+    fx.binMode = e.target.value;
+    syncFxUiFromState();
+    applyCurrentTargetFxRealtime(false);
+    saveMeta();
+  };
+  const binEnEl = $('fx-bin-enable');
+  if (binEnEl) binEnEl.onchange = async (e) => {
+    await ensureAudio();
+    const fx = getTargetFxObj();
+    fx.binEnabled = e.target.checked;
+    applyCurrentTargetFxRealtime(false);
+    saveMeta();
+  };
   $('fx-reverb-size').onchange = async (e) => {
     await ensureAudio();
     const fx = getTargetFxObj();
@@ -2928,14 +4941,23 @@ function setupGuestModeFromUrl() {
 }
 
 async function init() {
-  if ('serviceWorker' in navigator) {
+  if ('serviceWorker' in navigator && /^https?:$/.test(location.protocol)) {
     navigator.serviceWorker.register('./sw.js').catch(console.warn);
+  }
+  if (location.protocol === 'file:') {
+    const note = document.createElement('div');
+    note.style.cssText = 'padding:6px 10px;font-size:12px;background:#3a2b12;color:#ffd166;text-align:center;';
+    note.textContent = '📁 file:// スタンドアロン動作中：Service Worker は無効、保存は localStorage / メモリ限定（音声データは再読込で消える場合があります）。グリッチは互換エンジンで動作します。';
+    const shell = document.getElementById('app');
+    if (shell) shell.prepend(note);
   }
 
   const saved = await dbGet('meta', 'appState');
   if (saved && saved.tabs) {
     state = Object.assign(createDefaultState(), saved);
     state.micFx = normalizeFx(saved.micFx || saved.fx);
+    state.dj = normalizeDj(saved.dj);
+    state.djLib = normalizeDjLib(saved.djLib);
     // ★古いバージョンの値('sender'/'receiver')をマイグレーション補正
     if (!['host', 'guest'].includes(state.lastRtcRole)) state.lastRtcRole = 'host';
     if (!['send', 'recv', 'duplex'].includes(state.lastCommMode)) state.lastCommMode = 'duplex';
@@ -2961,6 +4983,17 @@ async function init() {
     saveMeta();
   };
 
+  $('btn-dj').onclick = async () => {
+    await ensureAudio();
+    syncDjUi();
+    renderDjDecks();
+    renderDjMiniPads();
+    refreshDjMiniPads();
+    $('modal-dj').classList.remove('hidden');
+    startDjDisplay();
+  };
+  bindDjEvents();
+  syncDjUi();
   $('btn-mic').onclick = toggleMic;
   $('btn-pip').onclick = togglePiP;
   $('btn-stop-all').onclick = stopAllPads;
