@@ -248,7 +248,7 @@
         <div class="modal-body">
           <canvas id="dj-display" width="680" height="120" class="dj-display"></canvas>
           <div class="dj-top-row">
-            <button id="dj-enable" class="btn-secondary dj-on-btn">DJ OFF</button>
+            <label class="dj-switch-row dj-enable-row"><span class="dj-switch-lab">DJ</span><span class="ios-switch"><input type="checkbox" id="dj-enable" /><span class="ios-track"></span></span></label>
             <div class="dj-bpm-box">
               <button id="dj-bpm-minus" class="btn-mini">−</button>
               <div class="dj-bpm-read"><span id="dj-bpm-val">128</span><small>BPM</small></div>
@@ -262,20 +262,30 @@
           <div class="dj-stage">
             <div class="dj-deck">
               <div class="dj-deck-head"><span>💿 DISC 1</span><span id="dj1-now" class="dj-now">未ロード</span></div>
+            <div class="dj-deck-main">
+              <div class="dj-disc-col">
               <div id="dj1-disc" class="dj-disc" title="ドラッグでスクラッチ / バックキュー">
                 <div class="dj-disc-groove"></div>
                 <div class="dj-disc-label">DISC 1<small>33⅓ · SCRATCH</small></div>
                 <div class="dj-disc-marker"></div>
               </div>
-              <div id="dj1-tabs" class="dj-list-tabs"></div>
-              <div id="dj1-list" class="dj-track-list"></div>
+              <div id="dj1-loop-badge" class="dj-loop-badge hidden">🔁 LOOP中</div>
+              </div>
+              <div class="dj-list-col">
+                <div class="dj-list-head">
+                  <div id="dj1-tabs" class="dj-list-tabs"></div>
+                  <button id="dj1-rename" class="btn-mini" title="表示中のリスト名を変更">✎ 名前変更</button>
+                </div>
+                <div id="dj1-list" class="dj-track-list"></div>
+              </div>
+            </div>
               <div class="dj-prog"><div id="dj1-prog-fill" class="dj-prog-fill"></div></div>
               <div class="row-gap dj-deck-ctrl">
                 <button id="dj1-play" class="btn-primary">▶ 再生</button>
                 <button id="dj1-cue" class="btn-secondary">CUE</button>
                 <span id="dj1-time" class="dj-time">0:00 / 0:00</span>
-                <button id="dj1-add" class="btn-secondary">＋曲追加</button>
-                <input id="dj1-file" type="file" accept="audio/*" multiple hidden />
+                <button id="dj1-add" class="btn-secondary" title="音声ファイル、またはプレイリストファイル(.m3u/.m3u8/.pls/.txt/.json)を選ぶとそのままリストへ反映します">＋曲/リスト追加</button>
+                <input id="dj1-file" type="file" accept="audio/*,.m3u,.m3u8,.pls,.txt,.json" multiple hidden />
               </div>
               <div class="row-gap dj-deck-ctrl">
                 <button id="dj1-a" class="btn-secondary">A設定</button>
@@ -284,12 +294,15 @@
                 <span id="dj1-ab-info" class="muted">A-B 未設定</span>
               </div>
               <div class="row-gap dj-deck-ctrl">
+                <label class="dj-switch-row"><span class="dj-switch-lab">🔁 LOOP（この曲を繰り返す）</span><span class="ios-switch"><input type="checkbox" id="dj1-loop" /><span class="ios-track"></span></span></label>
+              </div>
+              <div class="row-gap dj-deck-ctrl">
                 <button id="dj1-bpm" class="btn-secondary">BPM推定→全体に適用</button>
-                <button id="dj1-sync" class="btn-secondary dj-sync-btn">SYNC</button>
+                <label class="dj-switch-row"><span class="dj-switch-lab">SYNC</span><span class="ios-switch"><input type="checkbox" id="dj1-sync" /><span class="ios-track"></span></span></label>
                 <span id="dj1-rate" class="dj-rate"></span>
               </div>
               <div class="row-gap dj-deck-ctrl">
-                <button id="dj1-pitch-mode" class="btn-secondary dj-pitch-btn" title="再生速度でピッチが変わる VINYL / 変わらない KEY LOCK を切替">💿 VINYL</button>
+                <label class="dj-switch-row"><span class="dj-switch-lab" id="dj1-pitch-label" title="OFF=VINYL（ピッチが変わる） / ON=KEY LOCK（ピッチが変わらない）">💿 VINYL</span><span class="ios-switch"><input type="checkbox" id="dj1-pitch-mode" /><span class="ios-track"></span></span></label>
                 <span class="dj-factor-lab">SYNC倍率</span>
                 <button class="btn-mini dj-factor-btn" data-deck="1" data-factor="0.5">×0.5</button>
                 <button class="btn-mini dj-factor-btn" data-deck="1" data-factor="1">×1</button>
@@ -363,20 +376,30 @@
             </div>
 <div class="dj-deck">
               <div class="dj-deck-head"><span>💿 DISC 2</span><span id="dj2-now" class="dj-now">未ロード</span></div>
+            <div class="dj-deck-main">
+              <div class="dj-disc-col">
               <div id="dj2-disc" class="dj-disc" title="ドラッグでスクラッチ / バックキュー">
                 <div class="dj-disc-groove"></div>
                 <div class="dj-disc-label">DISC 2<small>33⅓ · SCRATCH</small></div>
                 <div class="dj-disc-marker"></div>
               </div>
-              <div id="dj2-tabs" class="dj-list-tabs"></div>
-              <div id="dj2-list" class="dj-track-list"></div>
+              <div id="dj2-loop-badge" class="dj-loop-badge hidden">🔁 LOOP中</div>
+              </div>
+              <div class="dj-list-col">
+                <div class="dj-list-head">
+                  <div id="dj2-tabs" class="dj-list-tabs"></div>
+                  <button id="dj2-rename" class="btn-mini" title="表示中のリスト名を変更">✎ 名前変更</button>
+                </div>
+                <div id="dj2-list" class="dj-track-list"></div>
+              </div>
+            </div>
               <div class="dj-prog"><div id="dj2-prog-fill" class="dj-prog-fill"></div></div>
               <div class="row-gap dj-deck-ctrl">
                 <button id="dj2-play" class="btn-primary">▶ 再生</button>
                 <button id="dj2-cue" class="btn-secondary">CUE</button>
                 <span id="dj2-time" class="dj-time">0:00 / 0:00</span>
-                <button id="dj2-add" class="btn-secondary">＋曲追加</button>
-                <input id="dj2-file" type="file" accept="audio/*" multiple hidden />
+                <button id="dj2-add" class="btn-secondary" title="音声ファイル、またはプレイリストファイル(.m3u/.m3u8/.pls/.txt/.json)を選ぶとそのままリストへ反映します">＋曲/リスト追加</button>
+                <input id="dj2-file" type="file" accept="audio/*,.m3u,.m3u8,.pls,.txt,.json" multiple hidden />
               </div>
               <div class="row-gap dj-deck-ctrl">
                 <button id="dj2-a" class="btn-secondary">A設定</button>
@@ -385,12 +408,15 @@
                 <span id="dj2-ab-info" class="muted">A-B 未設定</span>
               </div>
               <div class="row-gap dj-deck-ctrl">
+                <label class="dj-switch-row"><span class="dj-switch-lab">🔁 LOOP（この曲を繰り返す）</span><span class="ios-switch"><input type="checkbox" id="dj2-loop" /><span class="ios-track"></span></span></label>
+              </div>
+              <div class="row-gap dj-deck-ctrl">
                 <button id="dj2-bpm" class="btn-secondary">BPM推定→全体に適用</button>
-                <button id="dj2-sync" class="btn-secondary dj-sync-btn">SYNC</button>
+                <label class="dj-switch-row"><span class="dj-switch-lab">SYNC</span><span class="ios-switch"><input type="checkbox" id="dj2-sync" /><span class="ios-track"></span></span></label>
                 <span id="dj2-rate" class="dj-rate"></span>
               </div>
               <div class="row-gap dj-deck-ctrl">
-                <button id="dj2-pitch-mode" class="btn-secondary dj-pitch-btn" title="再生速度でピッチが変わる VINYL / 変わらない KEY LOCK を切替">💿 VINYL</button>
+                <label class="dj-switch-row"><span class="dj-switch-lab" id="dj2-pitch-label" title="OFF=VINYL（ピッチが変わる） / ON=KEY LOCK（ピッチが変わらない）">💿 VINYL</span><span class="ios-switch"><input type="checkbox" id="dj2-pitch-mode" /><span class="ios-track"></span></span></label>
                 <span class="dj-factor-lab">SYNC倍率</span>
                 <button class="btn-mini dj-factor-btn" data-deck="2" data-factor="0.5">×0.5</button>
                 <button class="btn-mini dj-factor-btn" data-deck="2" data-factor="1">×1</button>
@@ -398,7 +424,7 @@
               </div>
             </div>
           </div>
-          <p class="muted" style="font-size:12px;">DJチェーンはサンプラーのマスター段とマイクの両方にかかります。グリッチの横軸は分割（1/1〜1/16拍）、縦軸はMIX。フィルターは中央=開放、左=HP、右=LP、縦=レゾナンス。プレイリストはDISC毎に独立（各5タブ）。KEY LOCKはブラウザの preservesPitch を使うため対応状況はブラウザ依存で、スクラッチ中は常にバイナル式になります。</p>
+          <p class="muted" style="font-size:12px;">DJチェーンはサンプラーのマスター段とマイクの両方にかかります。グリッチの横軸は分割（1/1〜1/16拍）、縦軸はMIX。フィルターは中央=開放、左=HP、右=LP、縦=レゾナンス。プレイリストはDISC毎に独立（各5タブ・名前変更可）。「＋曲/リスト追加」では音声と一緒にプレイリストファイル（.m3u/.pls/.json）を選ぶと、その並びのまま現在のリストへ反映されます（音声も一緒に選ぶと自動で紐付け）。LOOPスイッチはその曲だけを繰り返します。KEY LOCKはブラウザの preservesPitch を使うため対応状況はブラウザ依存で、スクラッチ中は常にバイナル式になります。</p>
         </div>
       </div>
     </div>

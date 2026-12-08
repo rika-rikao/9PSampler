@@ -873,3 +873,74 @@ body {
   .dj-deck { padding: 8px; }
   .dj-track-list { max-height: 120px; }
 }
+
+/* ===== v10: disc-left/list-right deck, iOS switches, fader sliders, loop badge ===== */
+.dj-deck-main { display: flex; gap: 10px; align-items: flex-start; margin-bottom: 4px; }
+.dj-disc-col { flex: 0 0 auto; text-align: center; }
+.dj-disc-col .dj-disc { width: min(30vw, 148px); margin: 2px auto 4px; }
+.dj-list-col { flex: 1 1 auto; min-width: 0; }
+.dj-list-head { display: flex; align-items: flex-start; gap: 6px; }
+.dj-list-head .dj-list-tabs { flex: 1; margin-bottom: 6px; }
+.dj-list-head .btn-mini { flex: 0 0 auto; font-size: 11px; white-space: nowrap; }
+.dj-list-col .dj-track-list { max-height: 148px; }
+.dj-loop-badge { display: inline-block; margin-top: 2px; padding: 3px 10px; border-radius: 999px;
+  background: #ff9f1c; color: #1c1503; font-size: 11px; font-weight: 800; letter-spacing: .04em;
+  animation: dj-loop-pulse 1.2s ease-in-out infinite; }
+@keyframes dj-loop-pulse { 0%,100% { opacity: 1; } 50% { opacity: .55; } }
+.dj-deck.looping { border-color: rgba(255,159,28,.75); box-shadow: 0 0 0 1px rgba(255,159,28,.45), 0 0 14px rgba(255,159,28,.18); }
+.dj-deck.looping .dj-disc { border-color: #ff9f1c; }
+
+/* iOS-style toggle switch */
+.dj-switch-row { display: inline-flex; align-items: center; gap: 8px; cursor: pointer; font-size: 12px; font-weight: 700; }
+.dj-switch-lab { white-space: nowrap; }
+.ios-switch { position: relative; display: inline-block; width: 51px; height: 31px; flex: 0 0 auto; }
+.ios-switch input { position: absolute; opacity: 0; width: 100%; height: 100%; margin: 0; cursor: pointer; z-index: 2; }
+.ios-switch .ios-track { position: absolute; inset: 0; border-radius: 999px; background: #63666e;
+  transition: background .25s ease; pointer-events: none; }
+.ios-switch .ios-track::after { content: ""; position: absolute; left: 2px; top: 2px; width: 27px; height: 27px;
+  border-radius: 50%; background: #fff; box-shadow: 0 2px 6px rgba(0,0,0,.35); transition: transform .25s ease; }
+.ios-switch input:checked + .ios-track { background: #34c759; }
+.ios-switch input:checked + .ios-track::after { transform: translateX(20px); }
+.ios-switch input:focus-visible + .ios-track { outline: 2px solid #2ea6ff; outline-offset: 2px; }
+.dj-enable-row { font-size: 13px; }
+/* Existing DJ checkboxes (hold / quantize / delay-sync) become switches too */
+#modal-dj .inline-check { display: inline-flex; align-items: center; gap: 8px; cursor: pointer; }
+#modal-dj .inline-check input[type="checkbox"] { -webkit-appearance: none; appearance: none; position: relative;
+  width: 51px; height: 31px; flex: 0 0 auto; margin: 0; border-radius: 999px; background: #63666e;
+  transition: background .25s ease; cursor: pointer; outline: none; }
+#modal-dj .inline-check input[type="checkbox"]::after { content: ""; position: absolute; left: 2px; top: 2px;
+  width: 27px; height: 27px; border-radius: 50%; background: #fff; box-shadow: 0 2px 6px rgba(0,0,0,.35);
+  transition: transform .25s ease; }
+#modal-dj .inline-check input[type="checkbox"]:checked { background: #34c759; }
+#modal-dj .inline-check input[type="checkbox"]:checked::after { transform: translateX(20px); }
+
+/* Fader-style sliders (anything you pinch and drag in DJ mode) */
+#modal-dj input[type="range"] { -webkit-appearance: none; appearance: none; height: 28px; background: transparent; cursor: pointer; }
+#modal-dj input[type="range"]::-webkit-slider-runnable-track { height: 6px; border-radius: 3px;
+  background: linear-gradient(180deg, #10121c, #23263a 45%, #10121c); box-shadow: inset 0 1px 3px rgba(0,0,0,.8), 0 1px 0 rgba(255,255,255,.07); }
+#modal-dj input[type="range"]::-webkit-slider-thumb { -webkit-appearance: none; appearance: none; width: 20px; height: 28px; margin-top: -11px;
+  border-radius: 4px; border: 1px solid rgba(0,0,0,.6);
+  background: linear-gradient(90deg, #3a3e4f 0 38%, #e8eaf2 38% 44%, #565b70 44% 56%, #e8eaf2 56% 62%, #3a3e4f 62% 100%);
+  box-shadow: 0 3px 7px rgba(0,0,0,.55); }
+#modal-dj input[type="range"]::-moz-range-track { height: 6px; border-radius: 3px;
+  background: linear-gradient(180deg, #10121c, #23263a 45%, #10121c); box-shadow: inset 0 1px 3px rgba(0,0,0,.8); }
+#modal-dj input[type="range"]::-moz-range-thumb { width: 20px; height: 28px; border-radius: 4px; border: 1px solid rgba(0,0,0,.6);
+  background: linear-gradient(90deg, #3a3e4f 0 38%, #e8eaf2 38% 44%, #565b70 44% 56%, #e8eaf2 56% 62%, #3a3e4f 62% 100%);
+  box-shadow: 0 3px 7px rgba(0,0,0,.55); }
+/* Crossfader: wider cap, center detent tick */
+.dj-xfade-wrap input[type="range"] { height: 34px; }
+.dj-xfade-wrap input[type="range"]::-webkit-slider-thumb { width: 26px; height: 34px; margin-top: -14px;
+  background: linear-gradient(90deg, #2c2f3e 0 42%, #ff5d7a 42% 50%, #e8eaf2 50% 58%, #2c2f3e 58% 100%); }
+.dj-xfade-wrap input[type="range"]::-moz-range-thumb { width: 26px; height: 34px;
+  background: linear-gradient(90deg, #2c2f3e 0 42%, #ff5d7a 42% 50%, #e8eaf2 50% 58%, #2c2f3e 58% 100%); }
+
+@media (orientation: landscape) {
+  .dj-disc-col .dj-disc { width: min(36vh, 215px); }
+  .dj-list-col .dj-track-list { max-height: 36vh; }
+}
+.dj-card.dj-wide .dj-disc-col .dj-disc, #modal-dj.dj-wide .dj-disc-col .dj-disc { width: min(36vh, 215px); }
+.dj-card.dj-wide .dj-list-col .dj-track-list, #modal-dj.dj-wide .dj-list-col .dj-track-list { max-height: 36vh; }
+@media (max-width: 640px) {
+  .dj-disc-col .dj-disc { width: min(27vw, 112px); }
+  .dj-list-col .dj-track-list { max-height: 112px; }
+}

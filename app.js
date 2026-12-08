@@ -217,7 +217,9 @@ function createDefaultDj() {
     pitchMode1: 'vinyl', // 'vinyl' (pitch follows rate) | 'key' (key lock)
     pitchMode2: 'vinyl',
     syncFactor1: 1,      // 0.5 | 1 | 2 (extra multiplier while BPM-synced)
-    syncFactor2: 1
+    syncFactor2: 1,
+    loopDeck1: false,    // v10: repeat-one (whole track) per deck
+    loopDeck2: false
   };
 }
 // Tempo-sync rate computation (pure).
@@ -287,7 +289,10 @@ function normalizeDjTabs(srcTabs) {
         duration: Number(tr.duration) || 0,
         bpm: Number(tr.bpm) || 0,
         loopA: Number(tr.loopA) || 0,
-        loopB: Number(tr.loopB) || 0
+        loopB: Number(tr.loopB) || 0,
+        url: typeof tr.url === 'string' ? tr.url : '',
+        srcId: typeof tr.srcId === 'string' ? tr.srcId : '',
+        missing: !!tr.missing
       })) : []
     };
   });
@@ -311,6 +316,66 @@ function normalizeDjLib(lib) {
   }
   return createDefaultDjLib();
 }
+// --- Playlist file parsing (pure) ---
+// Supports .m3u/.m3u8/.txt (EXTINF), .pls (INI-like) and .json
+// (array of strings / {name|title, url|file|path} objects, or {tracks:[...]}).
+// Returns [{ name, entry, duration }] in file order; entry is a URL or a
+// local path/name as written in the playlist.
+function djParsePlaylist(text, fileName) {
+  const ext = (String(fileName || '').split('.').pop() || '').toLowerCase();
+  const out = [];
+  if (ext === 'json') {
+    try {
+      const data = JSON.parse(text);
+      const arr = Array.isArray(data) ? data : (data && Array.isArray(data.tracks) ? data.tracks : []);
+      for (const it of arr) {
+        if (typeof it === 'string') out.push({ name: '', entry: it, duration: 0 });
+        else if (it && typeof it === 'object') {
+          const entry = String(it.url || it.file || it.path || it.src || '');
+          if (entry) out.push({ name: String(it.name || it.title || ''), entry, duration: Number(it.duration) || 0 });
+        }
+      }
+    } catch {}
+    return out;
+  }
+  if (ext === 'pls') {
+    const files = {}, titles = {};
+    for (const raw of String(text).split(/\r?\n/)) {
+      const m = raw.match(/^\s*(file|title)(\d+)\s*=\s*(.+?)\s*$/i);
+      if (m) { if (m[1].toLowerCase() === 'file') files[m[2]] = m[3]; else titles[m[2]] = m[3]; }
+    }
+    for (const k of Object.keys(files).sort((a, b) => Number(a) - Number(b))) {
+      out.push({ name: titles[k] || '', entry: files[k], duration: 0 });
+    }
+    return out;
+  }
+  // m3u / m3u8 / txt
+  let pending = null;
+  for (const raw of String(text).split(/\r?\n/)) {
+    const line = raw.trim();
+    if (!line) continue;
+    if (line.startsWith('#EXTINF:')) {
+      const rest = line.slice(8);
+      const comma = rest.indexOf(',');
+      const dur = comma >= 0 ? parseFloat(rest.slice(0, comma)) : NaN;
+      pending = { name: comma >= 0 ? rest.slice(comma + 1).trim() : '', duration: isFinite(dur) && dur > 0 ? dur : 0 };
+      continue;
+    }
+    if (line.startsWith('#')) continue;
+    out.push({ name: pending ? pending.name : '', entry: line, duration: pending ? pending.duration : 0 });
+    pending = null;
+  }
+  return out;
+}
+function djEntryBase(entry) {
+  const clean = String(entry || '').split(/[?#]/)[0].replace(/\\/g, '/');
+  const seg = clean.split('/').filter(Boolean).pop() || '';
+  try { return decodeURIComponent(seg); } catch { return seg; }
+}
+function djIsPlaylistFile(file) {
+  return /\.(m3u8?|pls|txt|json)$/i.test((file && file.name) || '');
+}
+
 // Equal-power crossfader gains for DISC1 / DISC2 dominance.
 function djXfadeGains(x) {
   const c = Math.min(1, Math.max(-1, Number(x) || 0));
@@ -390,6 +455,8 @@ function normalizeDj(dj) {
   if (!['master', 'disc1', 'disc2'].includes(merged.syncTarget)) merged.syncTarget = 'master';
   merged.syncDeck1 = !!merged.syncDeck1;
   merged.syncDeck2 = !!merged.syncDeck2;
+  merged.loopDeck1 = !!merged.loopDeck1;
+  merged.loopDeck2 = !!merged.loopDeck2;
   if (!['vinyl', 'key'].includes(merged.pitchMode1)) merged.pitchMode1 = 'vinyl';
   if (!['vinyl', 'key'].includes(merged.pitchMode2)) merged.pitchMode2 = 'vinyl';
   merged.syncFactor1 = [0.5, 1, 2].includes(Number(merged.syncFactor1)) ? Number(merged.syncFactor1) : 1;
@@ -1225,11 +1292,20 @@ function refreshOrbitTimer() {
 //     chunked, not per-128-sample realtime.
 // This function only *detects and reports*; it never fakes acceleration.
 function detectAccelCapabilities() {
+  // NOTE (v9 fix): never read `AudioContext.prototype.audioWorklet`.
+  // On secure contexts (https AND file://) `audioWorklet` is a WebIDL
+  // getter on BaseAudioContext.prototype; reading it through the
+  // prototype object throws "TypeError: Illegal invocation", which used
+  // to kill init() midway (see README v9). Probe an instance if we have
+  // one, otherwise fall back to the AudioWorkletNode global, and wrap
+  // the whole probe so capability *reporting* can never break the app.
+  let workletOk = false;
+  try { workletOk = audioCtx ? !!audioCtx.audioWorklet : (typeof AudioWorkletNode !== 'undefined'); } catch { workletOk = false; }
   const caps = {
-    webgpu: !!navigator.gpu,
-    webnn: !!(navigator.ml && navigator.ml.createContext),
+    webgpu: (() => { try { return !!navigator.gpu; } catch { return false; } })(),
+    webnn: (() => { try { return !!(navigator.ml && navigator.ml.createContext); } catch { return false; } })(),
     wasmSimd: (() => { try { return WebAssembly.validate(new Uint8Array([0,97,115,109,1,0,0,0,1,5,1,96,0,1,123,3,2,1,0,10,10,1,8,0,65,0,253,15,26,11])); } catch { return false; } })(),
-    audioWorklet: !!(window.AudioContext && AudioContext.prototype.audioWorklet !== undefined),
+    audioWorklet: workletOk,
     sampleRate: audioCtx ? audioCtx.sampleRate : null,
     baseLatency: audioCtx ? (audioCtx.baseLatency ?? null) : null,
     outputLatency: audioCtx ? (audioCtx.outputLatency ?? null) : null
@@ -1243,7 +1319,21 @@ function detectAccelCapabilities() {
   return caps;
 }
 
+// v9: ensureAudio() must never reject. Many UI handlers do
+// `await ensureAudio(); <open modal / toggle state>` — a rejection used
+// to silently swallow the UI action. Failures are logged and the UI
+// continues (audio features degrade, buttons/modals keep working).
+let audioInitError = null;
 async function ensureAudio() {
+  try {
+    await ensureAudioInner();
+  } catch (e) {
+    audioInitError = e;
+    console.warn('ensureAudio failed (UI continues without full audio):', e);
+  }
+}
+
+async function ensureAudioInner() {
   if (!audioCtx) {
     const AudioCtx = window.AudioContext || window.webkitAudioContext;
     audioCtx = new AudioCtx({ latencyHint: 'interactive' });
@@ -1305,7 +1395,7 @@ async function ensureAudio() {
     applyDjParams();
     applyCommGains();
   }
-  if (audioCtx.state === 'suspended') {
+  if (audioCtx && audioCtx.state === 'suspended') {
     await audioCtx.resume();
   }
 }
@@ -3450,14 +3540,19 @@ function applyDjSync() {
     const eng = deckEngines[no];
     const want = no === 1 ? dj.pitchMode1 : dj.pitchMode2;
     if (eng && eng.pitchMode !== want) eng.setPitchMode(want);
-    const pmBtn = $(`dj${no}-pitch-mode`);
-    if (pmBtn) {
+    const pmSw = $(`dj${no}-pitch-mode`);
+    const pmLab = $(`dj${no}-pitch-label`);
+    if (pmSw || pmLab) {
       const eff = eng ? eng.effectivePitchMode() : want;
-      pmBtn.textContent = eff === 'key' ? '🎵 KEY LOCK' : '💿 VINYL';
-      pmBtn.classList.toggle('on', eff === 'key');
-      pmBtn.title = want === 'key' && eff !== 'key'
-        ? 'このブラウザは preservesPitch 非対応のため VINYL で再生しています'
-        : '再生速度でピッチが変わる VINYL / 変わらない KEY LOCK を切替';
+      // The switch shows the REQUESTED mode (user intent); the label shows
+      // when the browser cannot actually honour KEY LOCK.
+      if (pmSw && 'checked' in pmSw) pmSw.checked = want === 'key';
+      if (pmLab) {
+        pmLab.textContent = eff === 'key' ? '🎵 KEY LOCK' : (want === 'key' ? '🎵 KEY LOCK（非対応のためVINYL再生中）' : '💿 VINYL');
+        pmLab.title = want === 'key' && eff !== 'key'
+          ? 'このブラウザは preservesPitch 非対応のため VINYL で再生しています'
+          : '再生速度でピッチが変わる VINYL / 変わらない KEY LOCK を切替';
+      }
     }
   }
   for (const [no, r] of [[1, r1], [2, r2]]) {
@@ -3471,7 +3566,7 @@ function applyDjSync() {
   }
   for (const no of [1, 2]) {
     const b = $(`dj${no}-sync`);
-    if (b) b.classList.toggle('on', no === 1 ? dj.syncDeck1 : dj.syncDeck2);
+    if (b) { const on = no === 1 ? dj.syncDeck1 : dj.syncDeck2; if ('checked' in b) b.checked = on; else b.classList.toggle('on', on); }
     const fac = no === 1 ? dj.syncFactor1 : dj.syncFactor2;
     document.querySelectorAll(`.dj-factor-btn[data-deck="${no}"]`).forEach((fb) => {
       fb.classList.toggle('on', Number(fb.dataset.factor) === fac);
@@ -3692,8 +3787,12 @@ function syncDjUi() {
   const setV = (id, v) => { const el = $(id); if (el) el.value = v; };
   setT('dj-bpm-val', String(Math.round(dj.bpm * 10) / 10));
   setV('dj-bpm-slider', dj.bpm);
-  const onBtn = $('dj-enable');
-  if (onBtn) { onBtn.textContent = dj.enabled ? 'DJ ON' : 'DJ OFF'; onBtn.classList.toggle('on', dj.enabled); }
+  const onSw = $('dj-enable');
+  if (onSw) { if ('checked' in onSw) onSw.checked = dj.enabled; else { onSw.textContent = dj.enabled ? 'DJ ON' : 'DJ OFF'; onSw.classList.toggle('on', dj.enabled); } }
+  for (const no of [1, 2]) {
+    const lp = $(`dj${no}-loop`);
+    if (lp && 'checked' in lp) lp.checked = no === 1 ? dj.loopDeck1 : dj.loopDeck2;
+  }
   setT('dj-filter-val', (() => {
     const m = djFilterMapping(dj.filterX, dj.filterY);
     if (!m.active) return 'OPEN';
@@ -4013,6 +4112,19 @@ function createDeckEngine(no, destBus) {
 function handleDeckEnded(no) {
   const d = djDecks[no];
   const eng = deckEngines[no];
+  // v10: repeat-one — restart the same track instead of advancing.
+  const djNow = normalizeDj(state.dj);
+  const loopOne = no === 1 ? djNow.loopDeck1 : djNow.loopDeck2;
+  const curTr = djDeckTrack(no);
+  if (loopOne && curTr && d.buffer) {
+    d.playing = false;
+    const startAt = curTr.loopA > 0 ? curTr.loopA : 0;
+    if (eng) { eng.pause(); eng.seek(startAt); }
+    d.offset = startAt;
+    playDjDeck(no);
+    renderDjDecks();
+    return;
+  }
   d.playing = false;
   if (eng) { eng.pause(); eng.seek(0); }
   d.offset = 0;
@@ -4074,11 +4186,33 @@ function djStopDeck(no) {
   d.playing = false;
 }
 
+function findDjTrack(no, trackId) {
+  for (const tab of djDeckLib(no).tabs) {
+    const tr = tab.tracks.find((t) => t.id === trackId);
+    if (tr) return tr;
+  }
+  return null;
+}
 async function loadDjTrack(no, trackId, autoplay = false) {
   await ensureAudio();
   djStopDeck(no);
   const d = djDecks[no];
-  const buffer = await getDecodedBuffer('dj_' + trackId);
+  const trPre = findDjTrack(no, trackId);
+  if (trPre && trPre.missing && !trPre.url) { uiAlert('この曲はプレイリストに名前だけ登録されています。同じ名前の音声ファイルを「＋曲追加」で追加してください。'); return; }
+  const audioKey = 'dj_' + (trPre && trPre.srcId ? trPre.srcId : trackId);
+  let buffer = await getDecodedBuffer(audioKey);
+  if (!buffer && trPre && trPre.url) {
+    try {
+      const res = await fetch(trPre.url);
+      if (!res.ok) throw new Error('HTTP ' + res.status);
+      const ab = await res.arrayBuffer();
+      await dbSet('audio', 'dj_' + trackId, ab);
+      buffer = await getDecodedBuffer('dj_' + trackId);
+    } catch (e) {
+      uiAlert('URLから読み込めませんでした（ネットワーク／CORSの可能性があります）: ' + trPre.url);
+      return;
+    }
+  }
   if (!buffer) { uiAlert('音声データが見つかりませんでした'); return; }
   d.buffer = buffer;
   d.trackId = trackId;
@@ -4156,27 +4290,86 @@ function estimateBpmFromBuffer(buffer) {
   for (let i = 0; i < len; i++) mono[i] = (ch0[start + i] + ch1[start + i]) * 0.5;
   return estimateBpmFromMono(mono, buffer.sampleRate);
 }
-async function addDjTracks(no, files) {
-  if (!files || !files.length) return;
+async function addDjAudioTrack(no, file, meta = {}) {
   await ensureAudio();
   const list = djDeckTracks(no);
-  for (const file of files) {
-    try {
-      const arrBuf = await file.arrayBuffer();
-      const id = `trk_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
-      await dbSet('audio', 'dj_' + id, arrBuf);
-      const buf = await audioCtx.decodeAudioData(arrBuf.slice(0));
-      bufferCache.set('dj_' + id, buf);
-      const tr = { id, name: file.name.replace(/\.[^.]+$/, ''), duration: Math.round(buf.duration * 10) / 10, bpm: 0, loopA: 0, loopB: 0 };
-      list.push(tr);
-      renderDjDecks();
-      // background BPM estimate (does not touch the global BPM until asked)
-      setTimeout(() => {
-        try { const est = estimateBpmFromBuffer(buf); if (est.bpm > 0) { tr.bpm = est.bpm; saveMeta(); applyDjSync(); renderDjDecks(); } } catch {}
-      }, 30);
-    } catch (e) {
-      uiAlert('読み込めないファイルがありました: ' + file.name);
+  const arrBuf = await file.arrayBuffer();
+  const id = `trk_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
+  await dbSet('audio', 'dj_' + id, arrBuf);
+  const buf = await audioCtx.decodeAudioData(arrBuf.slice(0));
+  bufferCache.set('dj_' + id, buf);
+  const tr = { id, name: meta.name || file.name.replace(/\.[^.]+$/, ''), duration: Math.round(buf.duration * 10) / 10, bpm: 0, loopA: 0, loopB: 0, url: '', srcId: '', missing: false };
+  list.push(tr);
+  renderDjDecks();
+  setTimeout(() => {
+    try { const est = estimateBpmFromBuffer(buf); if (est.bpm > 0) { tr.bpm = est.bpm; saveMeta(); applyDjSync(); renderDjDecks(); } } catch {}
+  }, 30);
+  return tr;
+}
+async function addDjTracks(no, files) {
+  if (!files || !files.length) return;
+  const all = [...files];
+  const playlistFiles = all.filter(djIsPlaylistFile);
+  const audioFiles = all.filter((f) => !djIsPlaylistFile(f));
+  if (!playlistFiles.length) {
+    for (const file of audioFiles) {
+      try { await addDjAudioTrack(no, file); }
+      catch (e) { uiAlert('読み込めないファイルがありました: ' + file.name); }
     }
+    saveMeta();
+    renderDjDecks();
+    return;
+  }
+  // Playlist import: match entries against audio files chosen together,
+  // tracks already in this deck, and http(s) URLs.
+  const byName = new Map();
+  for (const f of audioFiles) {
+    byName.set(f.name.toLowerCase(), f);
+    byName.set(f.name.replace(/\.[^.]+$/, '').toLowerCase(), f);
+  }
+  const usedFiles = new Set();
+  let addedAudio = 0;
+  for (const pf of playlistFiles) {
+    let entries = [];
+    try { entries = djParsePlaylist(await pf.text(), pf.name); }
+    catch (e) { uiAlert('プレイリストを読み込めませんでした: ' + pf.name); continue; }
+    if (!entries.length) { uiAlert('プレイリストに曲が見つかりませんでした: ' + pf.name); continue; }
+    // NOTE: do not cache the tracks array here — renderDjDecks() rebuilds
+    // state.djLib via normalizeDjLib(), which replaces the arrays. Always
+    // push through a fresh djDeckTracks(no) lookup.
+    let ok = 0, miss = 0;
+    for (const ent of entries) {
+      const base = djEntryBase(ent.entry);
+      const title = ent.name || base.replace(/\.[^.]+$/, '') || ent.entry;
+      try {
+        if (/^https?:\/\//i.test(ent.entry)) {
+          djDeckTracks(no).push({ id: `trk_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`, name: title, duration: ent.duration || 0, bpm: 0, loopA: 0, loopB: 0, url: ent.entry, srcId: '', missing: false });
+          ok++;
+        } else if (byName.has(base.toLowerCase()) || byName.has(base.replace(/\.[^.]+$/, '').toLowerCase())) {
+          const f = byName.get(base.toLowerCase()) || byName.get(base.replace(/\.[^.]+$/, '').toLowerCase());
+          await addDjAudioTrack(no, f, { name: title });
+          usedFiles.add(f);
+          ok++;
+        } else {
+          const existing = djDeckLib(no).tabs.flatMap((t) => t.tracks).find((t) => !t.missing && (t.name.toLowerCase() === title.toLowerCase() || t.name.toLowerCase() === base.replace(/\.[^.]+$/, '').toLowerCase()));
+          if (existing) {
+            djDeckTracks(no).push({ id: `trk_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`, name: title, duration: existing.duration, bpm: existing.bpm, loopA: 0, loopB: 0, url: existing.url || '', srcId: existing.srcId || existing.id, missing: false });
+            ok++;
+          } else {
+            djDeckTracks(no).push({ id: `trk_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`, name: title, duration: ent.duration || 0, bpm: 0, loopA: 0, loopB: 0, url: '', srcId: '', missing: true });
+            miss++;
+          }
+        }
+      } catch (e) { miss++; }
+      renderDjDecks();
+    }
+    uiAlert(`プレイリスト「${pf.name}」を反映しました: ${ok}曲を追加` + (miss ? `（うち${miss}曲は音声が見つからず名前のみ登録。音声ファイルも一緒に選ぶと紐付きます）` : ''));
+  }
+  // Audio files not referenced by any playlist are appended as usual.
+  for (const f of audioFiles) {
+    if (usedFiles.has(f)) continue;
+    try { await addDjAudioTrack(no, f); addedAudio++; }
+    catch (e) { uiAlert('読み込めないファイルがありました: ' + f.name); }
   }
   saveMeta();
   renderDjDecks();
@@ -4199,6 +4392,17 @@ async function estimateDjDeckBpm(no, applyGlobal = true) {
   }
   renderDjDecks();
 }
+function renameDjListPrompt(no, tabIdx = null) {
+  const idx = tabIdx === null ? djDeckTabIdx(no) : tabIdx;
+  const tab = djDeckLib(no).tabs[idx];
+  if (!tab) return;
+  const next = uiPrompt(`DISC${no} のリスト名を入力してください`, tab.name);
+  if (next !== null) {
+    tab.name = next.trim() || `List ${idx + 1}`;
+    saveMeta();
+    renderDjDecks();
+  }
+}
 function renderDjDecks() {
   state.djLib = normalizeDjLib(state.djLib);
   for (const no of [1, 2]) {
@@ -4214,16 +4418,18 @@ function renderDjDecks() {
         if (no === 1) state.dj.deck1Tab = Number(b.dataset.tab); else state.dj.deck2Tab = Number(b.dataset.tab);
         saveMeta(); renderDjDecks();
       };
+      b.ondblclick = () => renameDjListPrompt(no, Number(b.dataset.tab));
+      b.title = 'クリックで切替 / ダブルクリックで名前変更';
     });
     const tracks = djDeckTracks(no);
     const d = djDecks[no];
     listEl.innerHTML = tracks.length ? tracks.map((t, i) =>
       `<div class="dj-track ${t.id === d.trackId ? 'loaded' : ''}" data-id="${t.id}">
         <span class="dj-track-name">${i + 1}. ${djEsc(t.name)}</span>
-        <span class="dj-track-meta">${djFmtTime(t.duration)}${t.bpm ? ` · ${t.bpm}bpm` : ''}${t.loopB > t.loopA ? ` · A-B ${djFmtTime(t.loopA)}–${djFmtTime(t.loopB)}` : ''}</span>
+        <span class="dj-track-meta">${t.missing ? '音声なし · ' : ''}${t.url ? 'URL · ' : ''}${djFmtTime(t.duration)}${t.bpm ? ` · ${t.bpm}bpm` : ''}${t.loopB > t.loopA ? ` · A-B ${djFmtTime(t.loopA)}–${djFmtTime(t.loopB)}` : ''}</span>
         <button class="btn-mini dj-track-del" data-id="${t.id}" title="削除">✕</button>
       </div>`).join('')
-      : '<div class="dj-track-empty">曲がありません。「＋曲追加」から音声ファイルを選んでください。</div>';
+      : '<div class="dj-track-empty">曲がありません。「＋曲追加」から音声ファイル／プレイリスト（.m3u/.pls/.json）を選んでください。</div>';
     listEl.querySelectorAll('.dj-track').forEach((row) => {
       row.onclick = (e) => {
         if (e.target.classList.contains('dj-track-del')) return;
@@ -4234,16 +4440,28 @@ function renderDjDecks() {
       b.onclick = async () => {
         const id = b.dataset.id;
         const tab = djDeckLib(no).tabs[djDeckTabIdx(no)];
+        const removedTr = tab.tracks.find((t) => t.id === id);
         tab.tracks = tab.tracks.filter((t) => t.id !== id);
         if (djDecks[no].trackId === id) { djStopDeck(no); djDecks[no].trackId = null; djDecks[no].buffer = null; const _e = deckEngines[no]; if (_e) _e.load(null); }
-        bufferCache.delete('dj_' + id);
-        await dbDel('audio', 'dj_' + id);
+        // Only delete the stored audio when no other entry references it
+        // (playlist imports can share one audio via srcId).
+        const audioId = removedTr && removedTr.srcId ? removedTr.srcId : id;
+        const stillUsed = djDeckLib(1).tabs.concat(djDeckLib(2).tabs).some((tb) => tb.tracks.some((t) => t.id === audioId || t.srcId === audioId));
+        if (!stillUsed) { bufferCache.delete('dj_' + audioId); await dbDel('audio', 'dj_' + audioId); }
         saveMeta(); renderDjDecks();
       };
     });
     const nowEl = $(`dj${no}-now`);
     const tr = djDeckTrack(no);
-    if (nowEl) nowEl.textContent = tr ? `${tr.name}${tr.bpm ? ` (${tr.bpm} BPM)` : ''}` : '未ロード';
+    const djForLoop = normalizeDj(state.dj);
+    const loopOne = no === 1 ? djForLoop.loopDeck1 : djForLoop.loopDeck2;
+    if (nowEl) nowEl.textContent = tr ? `${tr.name}${tr.bpm ? ` (${tr.bpm} BPM)` : ''}${loopOne ? ' · 🔁LOOP中' : ''}` : '未ロード';
+    const loopBadge = $(`dj${no}-loop-badge`);
+    if (loopBadge) loopBadge.classList.toggle('hidden', !loopOne);
+    const loopSw = $(`dj${no}-loop`);
+    if (loopSw && 'checked' in loopSw) loopSw.checked = loopOne;
+    const deckEl = listEl.closest('.dj-deck');
+    if (deckEl) deckEl.classList.toggle('looping', loopOne);
     const playBtn = $(`dj${no}-play`);
     if (playBtn) playBtn.textContent = d.playing ? '⏸ 一時停止' : '▶ 再生';
     const abEl = $(`dj${no}-ab-info`);
@@ -4362,13 +4580,22 @@ function bindDjDeckEvents() {
   };
   for (const no of [1, 2]) {
     bindDjDisc(no);
-    const syncBtn = $(`dj${no}-sync`);
-    if (syncBtn) syncBtn.onclick = async () => {
+    const syncSw = $(`dj${no}-sync`);
+    if (syncSw) syncSw.onchange = async (e) => {
+      const val = !!e.target.checked; // capture before any await (applyDjSync rewrites .checked from state)
       await ensureAudio();
       state.dj = normalizeDj(state.dj);
-      if (no === 1) state.dj.syncDeck1 = !state.dj.syncDeck1; else state.dj.syncDeck2 = !state.dj.syncDeck2;
+      if (no === 1) state.dj.syncDeck1 = val; else state.dj.syncDeck2 = val;
       applyDjParams(); saveMeta();
     };
+    const loopSw = $(`dj${no}-loop`);
+    if (loopSw) loopSw.onchange = (e) => {
+      state.dj = normalizeDj(state.dj);
+      if (no === 1) state.dj.loopDeck1 = !!e.target.checked; else state.dj.loopDeck2 = !!e.target.checked;
+      saveMeta(); renderDjDecks();
+    };
+    const renameBtn = $(`dj${no}-rename`);
+    if (renameBtn) renameBtn.onclick = () => renameDjListPrompt(no);
     $(`dj${no}-play`).onclick = async () => {
       await ensureAudio();
       const d = djDecks[no];
@@ -4399,11 +4626,10 @@ function bindDjDeckEvents() {
   });
   for (const no of [1, 2]) {
     const pm = $(`dj${no}-pitch-mode`);
-    if (pm) pm.onclick = async () => {
+    if (pm) pm.onchange = async (e) => {
+      const next = e.target.checked ? 'key' : 'vinyl'; // capture before any await
       await ensureAudio();
       state.dj = normalizeDj(state.dj);
-      const cur = no === 1 ? state.dj.pitchMode1 : state.dj.pitchMode2;
-      const next = cur === 'key' ? 'vinyl' : 'key';
       if (no === 1) state.dj.pitchMode1 = next; else state.dj.pitchMode2 = next;
       applyDjParams(); saveMeta();
     };
@@ -4428,7 +4654,9 @@ function bindDjDeckEvents() {
 function bindDjEvents() {
   bindDjDeckEvents();
   const upd = (fn) => { state.dj = normalizeDj(state.dj); fn(state.dj); applyDjParams(); saveMeta(); };
-  $('dj-enable').onclick = async () => { await ensureAudio(); upd((dj) => { dj.enabled = !dj.enabled; if (dj.enabled) djResetBeat(); }); };
+  const djEnableEl = $('dj-enable');
+  if (djEnableEl && 'checked' in djEnableEl) djEnableEl.onchange = async (e) => { const val = !!e.target.checked; await ensureAudio(); upd((dj) => { dj.enabled = val; if (dj.enabled) djResetBeat(); }); };
+  else if (djEnableEl) djEnableEl.onclick = async () => { await ensureAudio(); upd((dj) => { dj.enabled = !dj.enabled; if (dj.enabled) djResetBeat(); }); };
   $('dj-tap').onclick = async () => { await ensureAudio(); djTapTempo(); };
   $('dj-beat-reset').onclick = async () => { await ensureAudio(); djResetBeat(); };
   $('dj-bpm-slider').oninput = (e) => upd((dj) => { dj.bpm = parseFloat(e.target.value); });
@@ -4609,7 +4837,11 @@ function syncFxUiFromState() {
   setT('val-bin-crossfeed', `${Math.round((fx.binCrossfeed ?? 0.35) * 100)}%`); setT('val-bin-orbit', `${fx.binOrbit ?? 0}°/s`);
   setT('val-bin-head', `${(fx.binHeadScale ?? 1).toFixed(2)}x`);
   const acc = $('fx-accel-status');
-  if (acc && !acc.dataset.done) { acc.dataset.done = '1'; acc.textContent = detectAccelCapabilities().summary; }
+  if (acc && !acc.dataset.done) {
+    acc.dataset.done = '1';
+    try { acc.textContent = detectAccelCapabilities().summary; }
+    catch (e) { console.warn('capability probe failed:', e); acc.textContent = '対応状況: 取得失敗'; }
+  }
 
   renderFxOrderFlow();
   $('btn-mic-fx-toggle').classList.toggle('on', state.micFx.enabled);
@@ -4952,7 +5184,15 @@ async function init() {
     if (shell) shell.prepend(note);
   }
 
-  const saved = await dbGet('meta', 'appState');
+  // v9: a corrupt/legacy saved state (or a storage failure) must not
+  // abort init — fall back to defaults and keep binding the UI.
+  let saved = null;
+  try {
+    saved = await dbGet('meta', 'appState');
+  } catch (e) {
+    console.warn('saved state load failed, using defaults:', e);
+  }
+  try {
   if (saved && saved.tabs) {
     state = Object.assign(createDefaultState(), saved);
     state.micFx = normalizeFx(saved.micFx || saved.fx);
@@ -4965,16 +5205,24 @@ async function init() {
       tab.pads.forEach((p) => { p.fx = normalizeFx(p.fx); });
     });
   }
+  } catch (e) {
+    console.warn('saved state migration failed, using defaults:', e);
+    state = createDefaultState();
+  }
 
-  applyUiScale(state.uiScale || 1.0);
-  renderTabs();
-  renderGrid();
-  updatePlaylistUI();
-  syncFxUiFromState();
-  bindFxEvents();
-  bindStorageEvents();
-  updateCommVisuals();
-  progressLoop();
+  // v9: run each init phase in isolation. Before this, a single throw
+  // (the detectAccelCapabilities "Illegal invocation") aborted init()
+  // here and left every button/modal handler below unbound.
+  const step = (name, fn) => { try { fn(); } catch (e) { console.error(`init step "${name}" failed:`, e); } };
+  step('applyUiScale', () => applyUiScale(state.uiScale || 1.0));
+  step('renderTabs', renderTabs);
+  step('renderGrid', renderGrid);
+  step('updatePlaylistUI', updatePlaylistUI);
+  step('syncFxUiFromState', syncFxUiFromState);
+  step('bindFxEvents', bindFxEvents);
+  step('bindStorageEvents', bindStorageEvents);
+  step('updateCommVisuals', updateCommVisuals);
+  step('progressLoop', progressLoop);
 
   $('ui-scale').oninput = (e) => applyUiScale(parseFloat(e.target.value));
   $('ui-scale').onchange = () => saveMeta();
@@ -4984,16 +5232,17 @@ async function init() {
   };
 
   $('btn-dj').onclick = async () => {
+    // v9: open the modal FIRST. Audio init must never gate UI visibility.
+    $('modal-dj').classList.remove('hidden');
     await ensureAudio();
     syncDjUi();
     renderDjDecks();
     renderDjMiniPads();
     refreshDjMiniPads();
-    $('modal-dj').classList.remove('hidden');
     startDjDisplay();
   };
-  bindDjEvents();
-  syncDjUi();
+  try { bindDjEvents(); } catch (e) { console.error('bindDjEvents failed:', e); }
+  try { syncDjUi(); } catch (e) { console.error('syncDjUi failed:', e); }
   $('btn-mic').onclick = toggleMic;
   $('btn-pip').onclick = togglePiP;
   $('btn-stop-all').onclick = stopAllPads;
@@ -5337,7 +5586,23 @@ async function init() {
   $('btn-rtc-replay').onclick = replayLastRtcConnection;
   $('btn-rtc-disconnect-modal').onclick = () => disconnectRtc();
 
-  setupGuestModeFromUrl();
+  try { setupGuestModeFromUrl(); } catch (e) { console.warn('guest mode setup failed:', e); }
 }
 
-init();
+// v9 safety net: modal closing must work even if some init phase or
+// per-button binding failed. Delegated handlers registered at top
+// level (independent of init): any .btn-close[data-close] click hides
+// its modal, and Esc hides the topmost visible modal.
+document.addEventListener('click', (e) => {
+  const btn = e.target && e.target.closest ? e.target.closest('.btn-close[data-close]') : null;
+  if (!btn) return;
+  const target = document.getElementById(btn.dataset.close);
+  if (target) target.classList.add('hidden');
+});
+document.addEventListener('keydown', (e) => {
+  if (e.key !== 'Escape') return;
+  const visible = [...document.querySelectorAll('[id^="modal-"]')].filter((m) => !m.classList.contains('hidden'));
+  if (visible.length) visible[visible.length - 1].classList.add('hidden');
+});
+
+init().catch((e) => console.error('init failed (UI safety net still active):', e));
