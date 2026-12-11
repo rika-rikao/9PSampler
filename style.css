@@ -385,6 +385,29 @@ body {
   color: #fff;
 }
 
+/* v14: mic channel segment (L / ST / R) inside the narrow MIC rack */
+.mic-seg {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 2px;
+  width: 100%;
+}
+.mic-seg-btn {
+  border-radius: 5px;
+  border: 1px solid #3a4060;
+  background: var(--card);
+  color: var(--muted);
+  font-size: 9px;
+  font-weight: 800;
+  padding: 3px 0;
+  cursor: pointer;
+}
+.mic-seg-btn.on {
+  background: var(--accent);
+  color: #081018;
+  border-color: var(--accent);
+}
+
 .rack-fader {
   flex: 1;
   width: 34px;
@@ -944,3 +967,33 @@ body {
   .dj-disc-col .dj-disc { width: min(27vw, 112px); }
   .dj-list-col .dj-track-list { max-height: 112px; }
 }
+
+/* ===== v11: serverless manual signaling (QR / text) ===== */
+.manual-qr { display: block; width: min(80vw, 340px); height: auto; margin: 10px auto; background: #fff; border-radius: 8px; }
+.manual-scan-video { display: block; width: min(80vw, 340px); height: auto; margin: 10px auto; border-radius: 8px; background: #000; }
+#manual-block textarea { width: 100%; font-size: 11px; font-family: ui-monospace, monospace; word-break: break-all; }
+
+/* ===== v13: FX per-block toggles + comm mixer ===== */
+.fx-section-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+.fx-sub-head { display: flex; justify-content: space-between; align-items: center; gap: 8px;
+  font-size: 12px; font-weight: 700; color: var(--text); margin-top: 2px; }
+.fx-order-node.fx-off { opacity: .45; }
+.fx-order-node.fx-off span { text-decoration: line-through; }
+
+/* Comm mixer rows; fader look mirrors the DJ-mode faders (scoped copy so
+   DJ styles stay untouched). */
+.comm-mixer-row { display: grid; grid-template-columns: 128px 1fr 48px; align-items: center; gap: 8px; font-size: 12px; }
+.comm-mixer-lab { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.comm-mixer-val { text-align: right; color: var(--accent); font-variant-numeric: tabular-nums; }
+#modal-comm .comm-mixer-row input[type="range"] { -webkit-appearance: none; appearance: none; width: 100%; height: 28px; background: transparent; cursor: pointer; }
+#modal-comm .comm-mixer-row input[type="range"]::-webkit-slider-runnable-track { height: 6px; border-radius: 3px;
+  background: linear-gradient(180deg, #10121c, #23263a 45%, #10121c); box-shadow: inset 0 1px 3px rgba(0,0,0,.8), 0 1px 0 rgba(255,255,255,.07); }
+#modal-comm .comm-mixer-row input[type="range"]::-webkit-slider-thumb { -webkit-appearance: none; appearance: none; width: 20px; height: 28px; margin-top: -11px;
+  border-radius: 4px; border: 1px solid rgba(0,0,0,.6);
+  background: linear-gradient(90deg, #3a3e4f 0 38%, #e8eaf2 38% 44%, #565b70 44% 56%, #e8eaf2 56% 62%, #3a3e4f 62% 100%);
+  box-shadow: 0 3px 7px rgba(0,0,0,.55); }
+#modal-comm .comm-mixer-row input[type="range"]::-moz-range-track { height: 6px; border-radius: 3px;
+  background: linear-gradient(180deg, #10121c, #23263a 45%, #10121c); box-shadow: inset 0 1px 3px rgba(0,0,0,.8); }
+#modal-comm .comm-mixer-row input[type="range"]::-moz-range-thumb { width: 20px; height: 28px; border-radius: 4px; border: 1px solid rgba(0,0,0,.6);
+  background: linear-gradient(90deg, #3a3e4f 0 38%, #e8eaf2 38% 44%, #565b70 44% 56%, #e8eaf2 56% 62%, #3a3e4f 62% 100%);
+  box-shadow: 0 3px 7px rgba(0,0,0,.55); }

@@ -75,13 +75,20 @@ const TAB_COUNT = 5;
 const PAD_COUNT = 9;
 const DEFAULT_FX_ORDER = ['eq', 'comp', 'dist', 'crusher', 'pitch', 'space', 'binaural'];
 const FX_LABELS = {
-  eq: 'EQ',
-  comp: 'Comp',
-  dist: 'Dist',
-  crusher: 'BitCr',
-  pitch: 'Pitch/Fm',
-  space: 'Del/Rev',
-  binaural: 'Binaural'
+  eq: '5バンドEQ',
+  comp: 'コンプ',
+  dist: 'ディストーション',
+  crusher: 'ビットクラッシャー',
+  pitch: 'ピッチ/Fm',
+  space: '空間系(Del/Rev)',
+  binaural: 'バイノーラル'
+};
+// Per-block enable flags in the fx state (v13). Binaural keeps its
+// pre-existing binEnabled; space additionally has delay/reverb sub-flags
+// (delayEnabled / reverbEnabled) handled inside applyFxParamsToChain.
+const FX_BLOCK_FLAGS = {
+  eq: 'eqEnabled', comp: 'compEnabled', dist: 'distEnabled',
+  crusher: 'crusherEnabled', pitch: 'pitchEnabled', space: 'spaceEnabled'
 };
 const REVERB_PRESETS = {
   small: { sec: 0.6, decay: 3.5 },
@@ -136,6 +143,11 @@ const CLOUD_PROVIDERS = {
 function createDefaultFx() {
   return {
     enabled: false,
+    // Per-block ON/OFF (v13). Absent in old saves -> normalizeFx's
+    // Object.assign over defaults fills them with true (unchanged sound).
+    eqEnabled: true, compEnabled: true, distEnabled: true,
+    crusherEnabled: true, pitchEnabled: true, spaceEnabled: true,
+    delayEnabled: true, reverbEnabled: true,
     order: [...DEFAULT_FX_ORDER],
     eqLowFreq: 200,
     eqLow: 0,
@@ -504,9 +516,11 @@ function createDefaultState() {
     masterVol: 1.0,
     micVol: 1.0,
     micMonitor: false,
+    micChannel: 'L', // 'L' | 'stereo' | 'R' — which input channel(s) to use
     commVol: 1.0,
     commMuted: false,
     commSolo: false,
+    lowLatencyComm: false,
     lastRtcRole: 'host',
     lastCommMode: 'duplex',
     lastRoomCode: '',
@@ -589,6 +603,7 @@ let rtcRemoteGain = null;
 
 let micStream = null;
 let micSource = null;
+let micChannelRouter = null;
 let micGain = null;
 let micMonitorGain = null;
 let micFxChain = null;
@@ -992,6 +1007,18 @@ function createFxChain(ctx, fxConfig) {
   const wetGain = ctx.createGain();
   const output = ctx.createGain();
 
+  // v13: explicit channel topology. Until now this worked only by
+  // accident of GainNode defaults (channelCount=2, mode 'max',
+  // interpretation 'speakers'), which upmix a mono source to dual-mono
+  // at the first gain. Explicit 2ch/speakers guarantees the intended
+  // path: mono in -> dual-mono -> stereo FX blocks -> stereo out;
+  // stereo in passes through unchanged; >2ch in is downmixed to stereo.
+  for (const n of [input, output]) {
+    n.channelCount = 2;
+    n.channelCountMode = 'explicit';
+    n.channelInterpretation = 'speakers';
+  }
+
   // DC blocker at the wet entry: distortion/crusher can generate DC offset,
   // which eats headroom and thumps on bypass. 6 Hz highpass is inaudible.
   const dcBlock = ctx.createBiquadFilter();
@@ -1108,14 +1135,32 @@ function createFxChain(ctx, fxConfig) {
   binCfSplit.connect(cfLpL, 0); cfLpL.connect(cfDelayL); cfDelayL.connect(cfCrossR); cfCrossR.connect(binCfMerge, 0, 1);
   binCfMerge.connect(binCfGain); binCfGain.connect(binOut);
 
+  // Per-block bypass wrappers (v13): wrapIn/wrapOut gains with a dry path
+  // around the processor and a wet path through it. applyFxParamsToChain
+  // crossfades dry/wet per enable flag (click-free), and
+  // reconnectFxOrder only ever rewires wrapOut -> next wrapIn, so bypass
+  // and reordering compose. The processor stays fed while bypassed
+  // (state/tails stay warm); only its output is faded out. Binaural
+  // keeps its internal binEnabled bypass, so its wrapper stays
+  // wet=1/dry=0 permanently.
+  const wrapBlock = (procIn, procOut) => {
+    const wrapIn = ctx.createGain();
+    const wrapOut = ctx.createGain();
+    const dry = ctx.createGain(); dry.gain.value = 0;
+    const wet = ctx.createGain(); wet.gain.value = 1;
+    wrapIn.connect(dry); dry.connect(wrapOut);
+    wrapIn.connect(procIn);
+    procOut.connect(wet); wet.connect(wrapOut);
+    return { in: wrapIn, out: wrapOut, dry, wet, procIn, procOut };
+  };
   const blocks = {
-    eq: { in: eqLow, out: eqHigh },
-    comp: { in: comp, out: compMakeup },
-    dist: { in: dist, out: dist },
-    crusher: { in: crusherNode, out: crusherNode },
-    pitch: { in: pitchNode, out: formant },
-    space: { in: spaceIn, out: spaceOut },
-    binaural: { in: binIn, out: binOut }
+    eq: wrapBlock(eqLow, eqHigh),
+    comp: wrapBlock(comp, compMakeup),
+    dist: wrapBlock(dist, dist),
+    crusher: wrapBlock(crusherNode, crusherNode),
+    pitch: wrapBlock(pitchNode, formant),
+    space: wrapBlock(spaceIn, spaceOut),
+    binaural: wrapBlock(binIn, binOut)
   };
 
   const chain = {
@@ -1168,6 +1213,15 @@ function applyFxParamsToChain(chain, fx) {
   chain.dryGain.gain.setTargetAtTime(fx.enabled ? 0 : 1, now, 0.015);
   chain.wetGain.gain.setTargetAtTime(fx.enabled ? 1 : 0, now, 0.015);
 
+  // Per-block bypass crossfades (v13)
+  for (const key of Object.keys(FX_BLOCK_FLAGS)) {
+    const blk = chain.blocks[key];
+    if (!blk || !blk.dry) continue;
+    const on = fx[FX_BLOCK_FLAGS[key]] !== false;
+    blk.wet.gain.setTargetAtTime(on ? 1 : 0, now, T);
+    blk.dry.gain.setTargetAtTime(on ? 0 : 1, now, T);
+  }
+
   // EQ (5-band)
   chain.eqLow.frequency.setTargetAtTime(fx.eqLowFreq, now, T);
   chain.eqLow.gain.setTargetAtTime(fx.eqLow, now, T);
@@ -1209,7 +1263,7 @@ function applyFxParamsToChain(chain, fx) {
   }
 
   // Delay (feedback + damping now controllable, clamped for stability)
-  const dMix = Math.max(0, Math.min(1, fx.delayMix));
+  const dMix = fx.delayEnabled === false ? 0 : Math.max(0, Math.min(1, fx.delayMix));
   chain.delay.delayTime.setTargetAtTime(fx.delayTime, now, T);
   chain.delayDry.gain.setTargetAtTime(1 - dMix, now, T);
   chain.delayWet.gain.setTargetAtTime(dMix, now, T);
@@ -1221,7 +1275,7 @@ function applyFxParamsToChain(chain, fx) {
   if (chain.reverb.buffer !== targetRevBuf) {
     chain.reverb.buffer = targetRevBuf;
   }
-  const rMix = Math.max(0, Math.min(1, fx.reverbMix));
+  const rMix = fx.reverbEnabled === false ? 0 : Math.max(0, Math.min(1, fx.reverbMix));
   chain.reverbDry.gain.setTargetAtTime(1 - rMix, now, T);
   chain.reverbWet.gain.setTargetAtTime(rMix, now, T);
 
@@ -1690,6 +1744,82 @@ function updatePlaylistUI() {
 }
 
 // ===== 5. マイク入力 =====
+// v14: mic channel selection (L only / stereo / R only), replacing the
+// v13 mono downmix. Devices differ in how they present: a plain mono mic,
+// a stereo interface with signal only on L (or only on R), or a true
+// stereo mic/line input. The router picks the wanted channel(s) and
+// always delivers stereo (dual-mono for L/R) to micGain -> FX chain.
+function normalizeMicChannel(v) {
+  return ['L', 'stereo', 'R'].includes(v) ? v : 'L';
+}
+
+function buildMicChannelRouter(ctx, initialMode = 'L') {
+  const input = ctx.createGain();
+  // 'clamped-max' keeps a mono input mono (a default GainNode would
+  // upmix it to dual-mono, and then the splitter's R output would carry
+  // signal, so 'R' could never be silent for a mono device).
+  input.channelCount = 2;
+  input.channelCountMode = 'clamped-max';
+  input.channelInterpretation = 'speakers';
+  const output = ctx.createGain();
+  output.channelCount = 2;
+  output.channelCountMode = 'explicit';
+  output.channelInterpretation = 'speakers';
+
+  const splitter = ctx.createChannelSplitter(2);
+  const gainL = ctx.createGain();
+  const gainR = ctx.createGain();
+  const gainS = ctx.createGain();
+  input.connect(splitter);
+  splitter.connect(gainL, 0);
+  splitter.connect(gainR, 1);
+  input.connect(gainS);
+  // gainL/gainR carry 1ch; the explicit-stereo output upmixes them to
+  // dual-mono at full level (no -6dB downmix loss like v13).
+  gainL.connect(output);
+  gainR.connect(output);
+  gainS.connect(output);
+
+  const gains = { L: gainL, stereo: gainS, R: gainR };
+  function setMode(mode, immediate = false) {
+    const m = normalizeMicChannel(mode);
+    for (const [key, g] of Object.entries(gains)) {
+      const target = key === m ? 1 : 0;
+      if (immediate) {
+        g.gain.value = target;
+      } else {
+        g.gain.setTargetAtTime(target, ctx.currentTime, 0.02);
+      }
+    }
+  }
+  setMode(initialMode, true);
+
+  return {
+    input,
+    output,
+    setMode,
+    dispose() {
+      for (const n of [input, splitter, gainL, gainR, gainS, output]) {
+        try { n.disconnect(); } catch {}
+      }
+    }
+  };
+}
+
+function syncMicChannelUi() {
+  const m = normalizeMicChannel(state.micChannel);
+  document.querySelectorAll('.mic-seg-btn').forEach((b) => {
+    b.classList.toggle('on', b.dataset.micCh === m);
+  });
+}
+
+function setMicChannel(mode) {
+  state.micChannel = normalizeMicChannel(mode);
+  syncMicChannelUi();
+  if (micChannelRouter) micChannelRouter.setMode(state.micChannel);
+  saveMeta();
+}
+
 async function toggleMic() {
   await ensureAudio();
   const btn = $('btn-mic');
@@ -1704,13 +1834,22 @@ async function toggleMic() {
         }
       });
       micSource = audioCtx.createMediaStreamSource(micStream);
+      // v14: channel selection router (L / stereo / R) in front of
+      // micGain; replaces the v13 mono downmix. micGain itself is
+      // explicit stereo so the selected signal reaches the FX chain
+      // as stereo (dual-mono for L/R) at full level.
+      micChannelRouter = buildMicChannelRouter(audioCtx, normalizeMicChannel(state.micChannel));
       micGain = audioCtx.createGain();
+      micGain.channelCount = 2;
+      micGain.channelCountMode = 'explicit';
+      micGain.channelInterpretation = 'speakers';
       micMonitorGain = audioCtx.createGain();
 
       micGain.gain.value = state.micVol;
       micMonitorGain.gain.value = state.micMonitor ? 1 : 0;
 
-      micSource.connect(micGain);
+      micSource.connect(micChannelRouter.input);
+      micChannelRouter.output.connect(micGain);
       micGain.connect(micFxChain.input);
       // mic -> per-pad FX -> DJ FX (filter/glitch/delay) -> broadcast/monitor
       if (djMicNodes) djMicNodes.output.connect(micMonitorGain);
@@ -1726,6 +1865,7 @@ async function toggleMic() {
   } else {
     if (micStream) micStream.getTracks().forEach((t) => t.stop());
     if (micSource) micSource.disconnect();
+    if (micChannelRouter) { micChannelRouter.dispose(); micChannelRouter = null; }
     if (micGain) micGain.disconnect();
     if (djMicNodes && micMonitorGain) {
       try { djMicNodes.output.disconnect(micMonitorGain); } catch {}
@@ -2264,7 +2404,7 @@ function applyCommGains() {
     peers.forEach((pInfo) => {
       if (pInfo.mediaEl) {
         pInfo.mediaEl.muted = !!state.commMuted;
-        pInfo.mediaEl.volume = Math.max(0, Math.min(1, effectiveComm));
+        pInfo.mediaEl.volume = Math.max(0, Math.min(1, effectiveComm * (pInfo.peerVol ?? 1)));
       }
     });
   }
@@ -2276,16 +2416,90 @@ function applyCommGains() {
   if (samplerBus) samplerBus.gain.setTargetAtTime(state.commSolo ? 0 : 1, now, 0.015);
 }
 
-function boostOpusSdp(sdp) {
-  return sdp.replace(
+// Comm mixer (v13): per-peer receive volume, shown only when 2+ peers are
+// sending audio to us (1:1 keeps just the master COMM fader). Driven off
+// the peers Map, so it is signaling-agnostic: broker rooms, manual 1:1,
+// and any future multi-peer manual mode all share it.
+let _commMixerSig = '';
+function commPeerLabel(id, pInfo) {
+  const modeTxt = pInfo.mode === 'send' ? '送信のみ' : (pInfo.mode === 'recv' ? '受信のみ' : '送受信');
+  const name = id === 'manual_peer' ? '手動接続の相手' : `相手 (${String(id).slice(3, 7)})`;
+  return `${name} · ${modeTxt}`;
+}
+function renderCommMixer() {
+  const block = $('comm-mixer-block');
+  const list = $('comm-mixer-list');
+  if (!block || !list) return;
+  const receiving = [...peers.entries()].filter(([, p]) => p && p.mode !== 'recv');
+  const show = receiving.length >= 2;
+  block.classList.toggle('hidden', !show);
+  if (!show) { _commMixerSig = ''; list.innerHTML = ''; return; }
+  // Rebuild only when the peer set changes, so an in-progress fader drag
+  // is not destroyed by unrelated status updates.
+  const sig = receiving.map(([id]) => id).join('|');
+  if (sig === _commMixerSig && list.children.length === receiving.length) return;
+  _commMixerSig = sig;
+  list.innerHTML = '';
+  receiving.forEach(([id, pInfo]) => {
+    if (pInfo.peerVol === undefined) pInfo.peerVol = 1;
+    const row = uiDoc().createElement('div');
+    row.className = 'comm-mixer-row';
+    const lab = uiDoc().createElement('span');
+    lab.className = 'comm-mixer-lab';
+    lab.textContent = commPeerLabel(id, pInfo);
+    const fader = uiDoc().createElement('input');
+    fader.type = 'range'; fader.min = '0'; fader.max = '1.5'; fader.step = '0.01';
+    fader.value = String(pInfo.peerVol);
+    fader.dataset.peerId = id;
+    const val = uiDoc().createElement('span');
+    val.className = 'comm-mixer-val';
+    val.textContent = `${Math.round(pInfo.peerVol * 100)}%`;
+    fader.oninput = (e) => {
+      const v = parseFloat(e.target.value);
+      pInfo.peerVol = v;
+      val.textContent = `${Math.round(v * 100)}%`;
+      if (pInfo.peerGain && audioCtx) {
+        pInfo.peerGain.gain.setTargetAtTime(v, audioCtx.currentTime, 0.015);
+      }
+      if (isAppleMobile) applyCommGains();
+    };
+    row.appendChild(lab); row.appendChild(fader); row.appendChild(val);
+    list.appendChild(row);
+  });
+}
+
+function boostOpusSdp(sdp, lowLatency = false) {
+  let out = sdp.replace(
     /a=fmtp:(\d+) (.+)/g,
     (m, pt, params) => {
-      if (params.includes('minptime')) {
-        return `a=fmtp:${pt} ${params};stereo=1;sprop-stereo=1;maxaveragebitrate=128000`;
+      if (!params.includes('minptime')) return m;
+      let p = `${params};stereo=1;sprop-stereo=1;maxaveragebitrate=128000`;
+      if (lowLatency) {
+        // 10ms packetisation, no in-band FEC / DTX (both add delay)
+        p = p.replace(/minptime=\d+/, 'minptime=10');
+        if (!p.includes('maxptime=')) p += ';maxptime=10';
+        p += ';useinbandfec=0;usedtx=0';
       }
-      return m;
+      return `a=fmtp:${pt} ${p}`;
     }
   );
+  if (lowLatency) {
+    out = out.replace(/(m=audio [^\r\n]+)(\r\n)/, (m, line, eol) => `${line}${eol}a=ptime:10${eol}`);
+  }
+  return out;
+}
+// Low-latency mode: pin the receiver jitter buffer to the minimum
+// (jitterBufferTarget / legacy playoutDelayHint). null restores the
+// browser default. Applies live to existing receivers.
+function applyLowLatencyToReceivers(pc) {
+  if (!pc) return;
+  const on = state.lowLatencyComm === true;
+  try {
+    pc.getReceivers().forEach((r) => {
+      try { r.jitterBufferTarget = on ? 0 : null; } catch {}
+      try { r.playoutDelayHint = on ? 0 : null; } catch {}
+    });
+  } catch {}
 }
 
 function boostVideoCodecSdp(sdp, preferH265) {
@@ -2334,6 +2548,10 @@ function cleanupPeer(remotePeerId) {
   if (pInfo.audioSrc) {
     try { pInfo.audioSrc.disconnect(); } catch {}
   }
+  if (pInfo.peerGain) {
+    try { pInfo.peerGain.disconnect(); } catch {}
+    pInfo.peerGain = null;
+  }
   if (pInfo.mediaEl) pInfo.mediaEl.srcObject = null;
   if (pInfo.tileEl) pInfo.tileEl.remove();
   if (pInfo.pc) {
@@ -2341,6 +2559,7 @@ function cleanupPeer(remotePeerId) {
   }
   peers.delete(remotePeerId);
   renderVideoStage();
+  renderCommMixer();
 }
 
 function getConnectedCount() {
@@ -2398,6 +2617,7 @@ function updateCommVisuals(statusOverride = null) {
 
   $('btn-comm-mute').classList.toggle('on', state.commMuted);
   $('btn-comm-solo').classList.toggle('on', state.commSolo);
+  renderCommMixer();
 }
 
 function setRtcStatusAll(text, stateOverride = null) {
@@ -2406,6 +2626,7 @@ function setRtcStatusAll(text, stateOverride = null) {
 }
 
 function disconnectRtc(keepStatusText = null) {
+  try { stopManualScan(); } catch {}
   closeSignaling();
   Array.from(peers.keys()).forEach((id) => cleanupPeer(id));
   stopLocalVideo();
@@ -2426,11 +2647,11 @@ function amIOfferer(myId, myMode, theirId, theirMode) {
   return myId < theirId;
 }
 
-function createPeerForRemote(remotePeerId, remoteMode) {
+function createPeerForRemote(remotePeerId, remoteMode, iceServersOverride) {
   cleanupPeer(remotePeerId);
 
   const pc = new RTCPeerConnection({
-    iceServers: [
+    iceServers: iceServersOverride || [
       { urls: 'stun:stun.l.google.com:19302' },
       { urls: 'stun:stun1.l.google.com:19302' },
       { urls: 'stun:stun.cloudflare.com:3478' }
@@ -2443,10 +2664,13 @@ function createPeerForRemote(remotePeerId, remoteMode) {
     pendingCandidates: [],
     remoteStream: new MediaStream(),
     audioSrc: null,
+    peerGain: null,
+    peerVol: 1,
     tileEl: null,
     mediaEl: null
   };
   peers.set(remotePeerId, pInfo);
+  renderCommMixer();
 
   if (currentCommMode === 'send' || currentCommMode === 'duplex') {
     rtcStreamDest.stream.getAudioTracks().forEach((t) => pc.addTrack(t, rtcStreamDest.stream));
@@ -2478,12 +2702,20 @@ function createPeerForRemote(remotePeerId, remoteMode) {
   pc.ontrack = async (ev) => {
     await ensureAudio();
     pInfo.remoteStream.addTrack(ev.track);
+    applyLowLatencyToReceivers(pc);
 
     if (ev.track.kind === 'audio' && !isAppleMobile) {
       if (pInfo.audioSrc) { try { pInfo.audioSrc.disconnect(); } catch {} }
       const audioOnlyStream = new MediaStream([ev.track]);
       pInfo.audioSrc = audioCtx.createMediaStreamSource(audioOnlyStream);
-      pInfo.audioSrc.connect(rtcRemoteGain);
+      // Per-peer gain for the comm mixer (v13). Master comm volume/mute
+      // stays downstream on rtcRemoteGain.
+      if (!pInfo.peerGain) {
+        pInfo.peerGain = audioCtx.createGain();
+        pInfo.peerGain.gain.value = pInfo.peerVol ?? 1;
+      }
+      pInfo.audioSrc.connect(pInfo.peerGain);
+      pInfo.peerGain.connect(rtcRemoteGain);
     }
     ev.track.onended = () => renderVideoStage();
     renderVideoStage();
@@ -2555,7 +2787,7 @@ async function startRoomConnection({ roomCode, role, mode, videoSource, videoQua
             setRtcStatusAll('相手を発見！接続を開始しています...', 'connecting');
             const pInfo = createPeerForRemote(msg.from, msg.mode);
             const offer = await pInfo.pc.createOffer();
-            let sdp = boostOpusSdp(offer.sdp);
+            let sdp = boostOpusSdp(offer.sdp, state.lowLatencyComm === true);
             sdp = boostVideoCodecSdp(sdp, state.preferH265);
             await pInfo.pc.setLocalDescription({ type: 'offer', sdp });
             sendSignalMsg({ type: 'offer', from: myPeerId, to: msg.from, mode: currentCommMode, sdp: pInfo.pc.localDescription });
@@ -2572,7 +2804,7 @@ async function startRoomConnection({ roomCode, role, mode, videoSource, videoQua
           await pInfo.pc.setRemoteDescription(msg.sdp);
           await flushCandidatesFor(pInfo);
           const answer = await pInfo.pc.createAnswer();
-          let sdp = boostOpusSdp(answer.sdp);
+          let sdp = boostOpusSdp(answer.sdp, state.lowLatencyComm === true);
           sdp = boostVideoCodecSdp(sdp, state.preferH265);
           await pInfo.pc.setLocalDescription({ type: 'answer', sdp });
           sendSignalMsg({ type: 'answer', from: myPeerId, to: msg.from, mode: currentCommMode, sdp: pInfo.pc.localDescription });
@@ -2598,6 +2830,222 @@ async function startRoomConnection({ roomCode, role, mode, videoSource, videoQua
       }
     }
   );
+}
+
+// ===== Serverless manual signaling (QR / text) =====
+// For LANs where no external broker/STUN is reachable (e.g. school LANs).
+// Non-trickle: the full SDP (with host candidates only, iceServers: [])
+// is exchanged as one compressed blob, shown as a QR code and as text.
+// Flow: A creates an offer blob -> B pastes it and gets an answer blob ->
+// A pastes the answer. After that the existing WebRTC media path runs
+// peer-to-peer inside the LAN; no server is involved at any point.
+const MANUAL_PEER_ID = 'manual_peer';
+
+function b64urlEncode(bytes) {
+  let bin = '';
+  const CH = 0x8000;
+  for (let i = 0; i < bytes.length; i += CH) bin += String.fromCharCode.apply(null, bytes.subarray(i, i + CH));
+  return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+function b64urlDecode(text) {
+  const b64 = String(text).replace(/-/g, '+').replace(/_/g, '/');
+  const bin = atob(b64 + '='.repeat((4 - (b64.length % 4)) % 4));
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+async function encodeSignalPayload(obj) {
+  const bytes = new TextEncoder().encode(JSON.stringify(obj));
+  try {
+    if (typeof CompressionStream === 'function') {
+      const buf = await new Response(new Blob([bytes]).stream().pipeThrough(new CompressionStream('deflate'))).arrayBuffer();
+      return 'CPZ1.' + b64urlEncode(new Uint8Array(buf));
+    }
+  } catch {}
+  return 'CPJ1.' + b64urlEncode(bytes);
+}
+async function decodeSignalPayload(text) {
+  const t = String(text || '').trim();
+  if (t.startsWith('{')) return JSON.parse(t);
+  const dot = t.indexOf('.');
+  if (dot < 0) throw new Error('bad format');
+  const tag = t.slice(0, dot);
+  const bytes = b64urlDecode(t.slice(dot + 1));
+  let raw;
+  if (tag === 'CPZ1') {
+    if (typeof DecompressionStream !== 'function') throw new Error('no DecompressionStream');
+    raw = await new Response(new Blob([bytes]).stream().pipeThrough(new DecompressionStream('deflate'))).arrayBuffer();
+  } else if (tag === 'CPJ1') {
+    raw = bytes;
+  } else {
+    throw new Error('unknown tag');
+  }
+  const obj = JSON.parse(new TextDecoder().decode(raw));
+  if (!obj || obj.v !== 1 || !obj.sdp || typeof obj.sdp.sdp !== 'string') throw new Error('bad payload');
+  return obj;
+}
+function waitIceComplete(pc, timeoutMs = 4500) {
+  if (pc.iceGatheringState === 'complete') return Promise.resolve();
+  return new Promise((resolve) => {
+    const done = () => { pc.removeEventListener('icegatheringstatechange', onCh); resolve(); };
+    const onCh = () => { if (pc.iceGatheringState === 'complete') done(); };
+    pc.addEventListener('icegatheringstatechange', onCh);
+    setTimeout(done, timeoutMs);
+  });
+}
+function renderManualQr(text) {
+  const canvas = $('manual-qr');
+  if (!canvas) return false;
+  try {
+    if (typeof qrcode !== 'function') throw new Error('no qr lib');
+    const qr = qrcode(0, 'L');
+    qr.addData(text, 'Byte');
+    qr.make();
+    const n = qr.getModuleCount();
+    const scale = Math.max(2, Math.floor(600 / n));
+    const pad = scale * 3;
+    canvas.width = n * scale + pad * 2;
+    canvas.height = canvas.width;
+    const g = canvas.getContext('2d');
+    g.fillStyle = '#ffffff';
+    g.fillRect(0, 0, canvas.width, canvas.height);
+    g.fillStyle = '#000000';
+    for (let r = 0; r < n; r++) for (let c = 0; c < n; c++) {
+      if (qr.isDark(r, c)) g.fillRect(pad + c * scale, pad + r * scale, scale, scale);
+    }
+    canvas.classList.remove('hidden');
+    return true;
+  } catch {
+    canvas.classList.add('hidden');
+    return false;
+  }
+}
+function showManualOutput(text) {
+  const out = $('manual-out');
+  if (out) out.value = text;
+  const qrOk = renderManualQr(text);
+  const note = $('manual-qr-note');
+  if (note) note.textContent = qrOk ? '' : '（情報量が多いためQRは表示できません。テキストをコピーして渡してください）';
+}
+async function manualSetupContext() {
+  const role = $('rtc-role-select').value;
+  const mode = $('rtc-mode-select').value;
+  const videoSource = $('rtc-video-source').value;
+  const videoQuality = $('rtc-video-quality').value;
+  const preferH265 = $('rtc-prefer-h265').checked;
+  await ensureAudio();
+  disconnectRtc('手動接続を準備中...');
+  currentRtcRole = role;
+  currentCommMode = mode;
+  currentRoomCode = '手動接続';
+  state.lastRtcRole = role;
+  state.lastCommMode = mode;
+  state.lastVideoSource = videoSource;
+  state.lastVideoQuality = videoQuality;
+  state.preferH265 = preferH265;
+  saveMeta();
+  if (videoSource !== 'none' && mode !== 'recv') {
+    try {
+      setRtcStatusAll('カメラ / 画面を取得中...');
+      await startLocalVideo(videoSource, videoQuality);
+    } catch (err) {
+      uiAlert('映像の取得に失敗しました: ' + err.message);
+      throw err;
+    }
+  }
+  return { role, mode, preferH265 };
+}
+async function createManualOffer() {
+  const { preferH265 } = await manualSetupContext();
+  const pInfo = createPeerForRemote(MANUAL_PEER_ID, 'duplex', []);
+  const offer = await pInfo.pc.createOffer();
+  let sdp = boostOpusSdp(offer.sdp, state.lowLatencyComm === true);
+  sdp = boostVideoCodecSdp(sdp, preferH265);
+  await pInfo.pc.setLocalDescription({ type: 'offer', sdp });
+  await waitIceComplete(pInfo.pc);
+  const text = await encodeSignalPayload({ v: 1, kind: 'offer', mode: currentCommMode, sdp: pInfo.pc.localDescription });
+  showManualOutput(text);
+  setRtcStatusAll('接続情報を発行しました。QRかテキストを相手に渡し、返ってきた応答情報を下の欄に貼ってください');
+}
+async function applyManualInput() {
+  const inEl = $('manual-in');
+  const text = inEl ? inEl.value : '';
+  if (!text.trim()) return uiAlert('相手から受け取った情報を貼り付けてください');
+  let payload;
+  try {
+    payload = await decodeSignalPayload(text);
+  } catch {
+    return uiAlert('読み取れませんでした。接続情報のテキスト全体を、そのまま貼り付けてください');
+  }
+  if (payload.kind === 'offer') {
+    const myMode = $('rtc-mode-select').value;
+    if (!shouldConnectPair(myMode, payload.mode)) {
+      return uiAlert('送受信モードの組み合わせが合わないため接続できません（送信のみ同士／受信のみ同士は接続しません）');
+    }
+    const { preferH265 } = await manualSetupContext();
+    const pInfo = createPeerForRemote(MANUAL_PEER_ID, payload.mode, []);
+    await pInfo.pc.setRemoteDescription(payload.sdp);
+    const answer = await pInfo.pc.createAnswer();
+    let sdp = boostOpusSdp(answer.sdp, state.lowLatencyComm === true);
+    sdp = boostVideoCodecSdp(sdp, preferH265);
+    await pInfo.pc.setLocalDescription({ type: 'answer', sdp });
+    await waitIceComplete(pInfo.pc);
+    const outText = await encodeSignalPayload({ v: 1, kind: 'answer', mode: currentCommMode, sdp: pInfo.pc.localDescription });
+    showManualOutput(outText);
+    setRtcStatusAll('応答情報を作成しました。QRかテキストを相手に渡してください（相手が適用すると接続が始まります）');
+  } else if (payload.kind === 'answer') {
+    const pInfo = peers.get(MANUAL_PEER_ID);
+    if (!pInfo) return uiAlert('先に「① 接続情報を作成」を押してください');
+    if (pInfo.pc.signalingState !== 'have-local-offer') return uiAlert('この応答情報は今の状態では適用できません。接続情報を作り直してください');
+    await pInfo.pc.setRemoteDescription(payload.sdp);
+    setRtcStatusAll('応答を適用しました。P2P経路を確立中...');
+  } else {
+    return uiAlert('形式が違うようです（接続情報／応答情報ではありません）');
+  }
+}
+let manualScanState = null;
+function stopManualScan() {
+  if (!manualScanState) return;
+  if (manualScanState.timer) clearInterval(manualScanState.timer);
+  if (manualScanState.stream) manualScanState.stream.getTracks().forEach((t) => t.stop());
+  manualScanState = null;
+  const v = $('manual-scan-video');
+  if (v) { v.srcObject = null; v.classList.add('hidden'); }
+  const b = $('btn-manual-scan-stop');
+  if (b) b.classList.add('hidden');
+}
+async function startManualScan() {
+  if (!('BarcodeDetector' in window)) {
+    return uiAlert('このブラウザはQR読み取り（BarcodeDetector）に未対応です。テキストを貼り付けてください（Chrome系ブラウザで利用できます）');
+  }
+  stopManualScan();
+  let stream;
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment' }, audio: false });
+  } catch (e) {
+    return uiAlert('カメラを開けませんでした: ' + e.message);
+  }
+  const video = $('manual-scan-video');
+  video.srcObject = stream;
+  video.classList.remove('hidden');
+  $('btn-manual-scan-stop').classList.remove('hidden');
+  await video.play().catch(() => {});
+  const detector = new BarcodeDetector({ formats: ['qr_code'] });
+  const stateRef = { stream, timer: null };
+  manualScanState = stateRef;
+  stateRef.timer = setInterval(async () => {
+    if (manualScanState !== stateRef) return;
+    try {
+      const codes = await detector.detect(video);
+      if (codes && codes.length && codes[0].rawValue) {
+        const val = codes[0].rawValue;
+        stopManualScan();
+        const inEl = $('manual-in');
+        if (inEl) inEl.value = val;
+        setRtcStatusAll('QRを読み取りました。「貼り付けた情報を適用」を押してください');
+      }
+    } catch {}
+  }, 350);
 }
 
 async function replayLastRtcConnection() {
@@ -4740,7 +5188,9 @@ function renderFxOrderFlow() {
       wrap.appendChild(arrow);
     }
     const chip = uiDoc().createElement('div');
-    chip.className = 'fx-order-node';
+    const blkFlag = FX_BLOCK_FLAGS[key];
+    const blockOff = blkFlag ? fx[blkFlag] === false : (key === 'binaural' && fx.binEnabled === false);
+    chip.className = 'fx-order-node' + (blockOff ? ' fx-off' : '');
     chip.innerHTML = `
       <button type="button" class="btn-mini" ${idx === 0 ? 'disabled' : ''}>◀</button>
       <span>${FX_LABELS[key] || key}</span>
@@ -4801,12 +5251,12 @@ function syncFxUiFromState() {
   $('val-eq-high').textContent = `${fx.eqHigh}dB`;
   $('val-comp-thresh').textContent = `${fx.compThresh}dB`;
   $('val-comp-ratio').textContent = `${fx.compRatio}:1`;
-  $('val-dist').textContent = fx.dist;
+  $('val-dist').textContent = `${fx.dist}%`;
   $('val-bit-depth').textContent = `${fx.bitDepth}bit`;
   $('val-bit-rate').textContent = `${fx.bitRate}x`;
-  $('val-pitch').textContent = fx.pitch;
-  $('val-formant').textContent = fx.formant;
-  $('val-delay-time').textContent = `${fx.delayTime}s`;
+  $('val-pitch').textContent = `${fx.pitch > 0 ? '+' : ''}${fx.pitch}半音`;
+  $('val-formant').textContent = `${fx.formant > 0 ? '+' : ''}${fx.formant}`;
+  $('val-delay-time').textContent = `${Math.round(fx.delayTime * 1000)}ms`;
   $('val-delay-mix').textContent = `${Math.round(fx.delayMix * 100)}%`;
   $('val-reverb-mix').textContent = `${Math.round(fx.reverbMix * 100)}%`;
 
@@ -4827,6 +5277,12 @@ function syncFxUiFromState() {
   setT('val-reverb-predelay', `${Math.round((fx.reverbPredelay ?? 0.02) * 1000)}ms`); setT('val-reverb-damping', `${Math.round((fx.reverbDamping ?? 0.55) * 100)}%`);
   // binaural
   const binEn = $('fx-bin-enable'); if (binEn) binEn.checked = fx.binEnabled ?? true;
+  // Per-block ON/OFF toggles (v13)
+  const setChk = (id, v) => { const el = $(id); if (el) el.checked = v !== false; };
+  setChk('fx-eq-enable', fx.eqEnabled); setChk('fx-comp-enable', fx.compEnabled);
+  setChk('fx-dist-enable', fx.distEnabled); setChk('fx-crusher-enable', fx.crusherEnabled);
+  setChk('fx-pitch-enable', fx.pitchEnabled); setChk('fx-space-enable', fx.spaceEnabled);
+  setChk('fx-delay-enable', fx.delayEnabled); setChk('fx-reverb-enable', fx.reverbEnabled);
   setV('fx-bin-mode', fx.binMode || 'hrtf');
   setV('fx-bin-azimuth', fx.binAzimuth ?? 0); setV('fx-bin-elevation', fx.binElevation ?? 0);
   setV('fx-bin-distance', fx.binDistance ?? 1.2); setV('fx-bin-room', fx.binRoom ?? 0.25);
@@ -4889,12 +5345,35 @@ function bindFxEvents() {
   };
   const binEnEl = $('fx-bin-enable');
   if (binEnEl) binEnEl.onchange = async (e) => {
+    const on = !!e.target.checked; // capture before await (v10 race)
     await ensureAudio();
     const fx = getTargetFxObj();
-    fx.binEnabled = e.target.checked;
+    fx.binEnabled = on;
     applyCurrentTargetFxRealtime(false);
+    renderFxOrderFlow();
     saveMeta();
   };
+  // Per-block ON/OFF toggles (v13). Capture checked BEFORE await:
+  // syncFxUiFromState writes .checked back from state and would stomp a
+  // just-toggled switch whose handler had not resumed yet (v10 race).
+  const blockToggles = [
+    ['fx-eq-enable', 'eqEnabled'], ['fx-comp-enable', 'compEnabled'],
+    ['fx-dist-enable', 'distEnabled'], ['fx-crusher-enable', 'crusherEnabled'],
+    ['fx-pitch-enable', 'pitchEnabled'], ['fx-space-enable', 'spaceEnabled'],
+    ['fx-delay-enable', 'delayEnabled'], ['fx-reverb-enable', 'reverbEnabled']
+  ];
+  blockToggles.forEach(([id, flag]) => {
+    const el = $(id); if (!el) return;
+    el.onchange = async (e) => {
+      const on = !!e.target.checked;
+      await ensureAudio();
+      const fx = getTargetFxObj();
+      fx[flag] = on;
+      applyCurrentTargetFxRealtime(false);
+      renderFxOrderFlow();
+      saveMeta();
+    };
+  });
   $('fx-reverb-size').onchange = async (e) => {
     await ensureAudio();
     const fx = getTargetFxObj();
@@ -5201,6 +5680,7 @@ async function init() {
     // ★古いバージョンの値('sender'/'receiver')をマイグレーション補正
     if (!['host', 'guest'].includes(state.lastRtcRole)) state.lastRtcRole = 'host';
     if (!['send', 'recv', 'duplex'].includes(state.lastCommMode)) state.lastCommMode = 'duplex';
+    state.micChannel = normalizeMicChannel(state.micChannel);
     state.tabs.forEach((tab) => {
       tab.pads.forEach((p) => { p.fx = normalizeFx(p.fx); });
     });
@@ -5244,6 +5724,10 @@ async function init() {
   try { bindDjEvents(); } catch (e) { console.error('bindDjEvents failed:', e); }
   try { syncDjUi(); } catch (e) { console.error('syncDjUi failed:', e); }
   $('btn-mic').onclick = toggleMic;
+  document.querySelectorAll('.mic-seg-btn').forEach((b) => {
+    b.onclick = () => setMicChannel(b.dataset.micCh);
+  });
+  syncMicChannelUi();
   $('btn-pip').onclick = togglePiP;
   $('btn-stop-all').onclick = stopAllPads;
 
@@ -5520,7 +6004,10 @@ async function init() {
     $('rtc-video-source').value = state.lastVideoSource || 'none';
     $('rtc-video-quality').value = state.lastVideoQuality || '480p';
     $('rtc-prefer-h265').checked = state.preferH265 !== false;
+    const llcEl = $('rtc-low-latency');
+    if (llcEl) llcEl.checked = state.lowLatencyComm === true;
     $('host-invite-block').classList.toggle('hidden', safeRole !== 'host');
+    renderCommMixer();
     $('modal-comm').classList.remove('hidden');
   };
 
@@ -5584,6 +6071,31 @@ async function init() {
   };
 
   $('btn-rtc-replay').onclick = replayLastRtcConnection;
+  const llTgl = $('rtc-low-latency');
+  if (llTgl) llTgl.onchange = (e) => {
+    state.lowLatencyComm = !!e.target.checked;
+    saveMeta();
+    peers.forEach((p) => applyLowLatencyToReceivers(p.pc));
+    setRtcStatusAll(state.lowLatencyComm ? '低遅延モード ON（接続中のジッタバッファは即時、Opus 10ms化は次の接続から）' : '低遅延モード OFF');
+  };
+  const mo = $('btn-manual-offer');
+  if (mo) mo.onclick = async () => { try { await createManualOffer(); } catch (e) { setRtcStatusAll('手動接続エラー: ' + e.message); } };
+  const ma = $('btn-manual-apply');
+  if (ma) ma.onclick = async () => { try { await applyManualInput(); } catch (e) { setRtcStatusAll('手動接続エラー: ' + e.message); } };
+  const mc = $('btn-manual-copy');
+  if (mc) mc.onclick = async () => {
+    const out = $('manual-out');
+    if (!out || !out.value) return uiAlert('先に接続情報を作成してください');
+    out.select();
+    let copied = false;
+    try { await navigator.clipboard.writeText(out.value); copied = true; } catch {}
+    if (!copied) { try { copied = document.execCommand('copy'); } catch {} }
+    setRtcStatusAll(copied ? '接続情報をコピーしました' : 'コピーできませんでした（欄の内容を手動でコピーしてください）');
+  };
+  const ms = $('btn-manual-scan');
+  if (ms) ms.onclick = () => startManualScan();
+  const mss = $('btn-manual-scan-stop');
+  if (mss) mss.onclick = () => stopManualScan();
   $('btn-rtc-disconnect-modal').onclick = () => disconnectRtc();
 
   try { setupGuestModeFromUrl(); } catch (e) { console.warn('guest mode setup failed:', e); }

@@ -113,6 +113,11 @@
                 <button id="btn-mic-fx-toggle" class="btn-rack-fx" title="マイクFX ON/OFF">FX</button>
                 <button id="btn-mic-fx-edit" class="btn-rack-fx-edit" title="マイクFX設定">FX⚙️</button>
               </div>
+              <div class="mic-seg" role="group" aria-label="マイク入力チャンネル">
+                <button id="mic-ch-l" class="mic-seg-btn" data-mic-ch="L" title="Lのみ（モノマイク／Lに信号があるデバイス向け）">L</button>
+                <button id="mic-ch-st" class="mic-seg-btn" data-mic-ch="stereo" title="ステレオ（L/Rそのまま）">ST</button>
+                <button id="mic-ch-r" class="mic-seg-btn" data-mic-ch="R" title="Rのみ（Rに信号があるデバイス向け。モノデバイスでは無音になります）">R</button>
+              </div>
               <div id="fader-mic" class="rack-fader" title="マイク音量">
                 <div class="pad-fader-fill" style="height:50%"></div>
                 <div class="pad-fader-thumb" style="bottom:50%"></div>
@@ -448,21 +453,21 @@
           </section>
 
           <section class="io-block">
-            <h4>3バンド EQ (周波数帯 &amp; ゲイン)</h4>
+            <div class="fx-section-head"><h4>5バンド EQ（周波数帯 &amp; ゲイン）</h4><label class="ios-switch"><input id="fx-eq-enable" type="checkbox" checked /><span class="ios-track"></span></label></div>
             <div class="fx-row"><span>Low Freq</span><input id="fx-eq-low-freq" type="range" min="60" max="500" step="10" value="200" /><span id="val-eq-low-freq">200Hz</span></div>
             <div class="fx-row"><span>Low Gain</span><input id="fx-eq-low" type="range" min="-18" max="18" step="0.5" value="0" /><span id="val-eq-low">0dB</span></div>
-            <div class="fx-row"><span>Mid Freq</span><input id="fx-eq-mid-freq" type="range" min="300" max="4000" step="50" value="1000" /><span id="val-eq-mid-freq">1000Hz</span></div>
-            <div class="fx-row"><span>Mid Gain</span><input id="fx-eq-mid" type="range" min="-18" max="18" step="0.5" value="0" /><span id="val-eq-mid">0dB</span></div>
-            <div class="fx-row"><span>High Freq</span><input id="fx-eq-high-freq" type="range" min="2000" max="12000" step="200" value="4000" /><span id="val-eq-high-freq">4000Hz</span></div>
-            <div class="fx-row"><span>High Gain</span><input id="fx-eq-high" type="range" min="-18" max="18" step="0.5" value="0" /><span id="val-eq-high">0dB</span></div>
             <div class="fx-row"><span>LowMid Freq</span><input id="fx-eq-lowmid-freq" type="range" min="150" max="1200" step="10" value="400" /><span id="val-eq-lowmid-freq">400Hz</span></div>
             <div class="fx-row"><span>LowMid Gain</span><input id="fx-eq-lowmid" type="range" min="-18" max="18" step="0.5" value="0" /><span id="val-eq-lowmid">0dB</span></div>
+            <div class="fx-row"><span>Mid Freq</span><input id="fx-eq-mid-freq" type="range" min="300" max="4000" step="50" value="1000" /><span id="val-eq-mid-freq">1000Hz</span></div>
+            <div class="fx-row"><span>Mid Gain</span><input id="fx-eq-mid" type="range" min="-18" max="18" step="0.5" value="0" /><span id="val-eq-mid">0dB</span></div>
             <div class="fx-row"><span>HighMid Freq</span><input id="fx-eq-highmid-freq" type="range" min="800" max="8000" step="50" value="2500" /><span id="val-eq-highmid-freq">2500Hz</span></div>
             <div class="fx-row"><span>HighMid Gain</span><input id="fx-eq-highmid" type="range" min="-18" max="18" step="0.5" value="0" /><span id="val-eq-highmid">0dB</span></div>
+            <div class="fx-row"><span>High Freq</span><input id="fx-eq-high-freq" type="range" min="2000" max="12000" step="200" value="4000" /><span id="val-eq-high-freq">4000Hz</span></div>
+            <div class="fx-row"><span>High Gain</span><input id="fx-eq-high" type="range" min="-18" max="18" step="0.5" value="0" /><span id="val-eq-high">0dB</span></div>
           </section>
 
           <section class="io-block">
-            <h4>コンプレッサー</h4>
+            <div class="fx-section-head"><h4>コンプレッサー</h4><label class="ios-switch"><input id="fx-comp-enable" type="checkbox" checked /><span class="ios-track"></span></label></div>
             <div class="fx-row"><span>Threshold</span><input id="fx-comp-thresh" type="range" min="-50" max="0" step="1" value="0" /><span id="val-comp-thresh">0dB</span></div>
             <div class="fx-row"><span>Ratio</span><input id="fx-comp-ratio" type="range" min="1" max="20" step="0.5" value="1" /><span id="val-comp-ratio">1:1</span></div>
             <div class="fx-row"><span>Knee</span><input id="fx-comp-knee" type="range" min="0" max="40" step="1" value="18" /><span id="val-comp-knee">18dB</span></div>
@@ -472,22 +477,28 @@
           </section>
 
           <section class="io-block">
-            <h4>ディストーション &amp; ビットクラッシャー</h4>
-            <div class="fx-row"><span>Distortion</span><input id="fx-dist" type="range" min="0" max="100" step="1" value="0" /><span id="val-dist">0</span></div>
+            <h4>ディストーション / ビットクラッシャー（順序上は別ブロック）</h4>
+            <div class="fx-sub-head"><span>ディストーション</span><label class="ios-switch"><input id="fx-dist-enable" type="checkbox" checked /><span class="ios-track"></span></label></div>
+            <div class="fx-row"><span>Distortion</span><input id="fx-dist" type="range" min="0" max="100" step="1" value="0" /><span id="val-dist">0%</span></div>
+            <div class="fx-sub-head"><span>ビットクラッシャー</span><label class="ios-switch"><input id="fx-crusher-enable" type="checkbox" checked /><span class="ios-track"></span></label></div>
             <div class="fx-row"><span>BitDepth</span><input id="fx-bit-depth" type="range" min="2" max="16" step="1" value="16" /><span id="val-bit-depth">16bit</span></div>
             <div class="fx-row"><span>Downsample</span><input id="fx-bit-rate" type="range" min="1" max="24" step="1" value="1" /><span id="val-bit-rate">1x</span></div>
           </section>
 
           <section class="io-block">
-            <h4>簡易ピッチ &amp; フォルマント (±50)</h4>
-            <div class="fx-row"><span>Pitch(半音)</span><input id="fx-pitch" type="range" min="-12" max="12" step="1" value="0" /><span id="val-pitch">0</span></div>
+            <div class="fx-section-head"><h4>ピッチ &amp; フォルマント（ピッチ ±12半音 / フォルマント ±50）</h4><label class="ios-switch"><input id="fx-pitch-enable" type="checkbox" checked /><span class="ios-track"></span></label></div>
+            <div class="fx-row"><span>Pitch</span><input id="fx-pitch" type="range" min="-12" max="12" step="1" value="0" /><span id="val-pitch">0半音</span></div>
             <div class="fx-row"><span>Formant</span><input id="fx-formant" type="range" min="-50" max="50" step="1" value="0" /><span id="val-formant">0</span></div>
           </section>
 
           <section class="io-block">
-            <h4>空間系 (Delay / Reverb Dry-Wet ミックス)</h4>
-            <div class="fx-row"><span>Delay Time</span><input id="fx-delay-time" type="range" min="0.05" max="0.8" step="0.01" value="0.25" /><span id="val-delay-time">0.25s</span></div>
+            <div class="fx-section-head"><h4>空間系ディレイ / リバーブ（順序上は1ブロック）</h4><label class="ios-switch"><input id="fx-space-enable" type="checkbox" checked /><span class="ios-track"></span></label></div>
+            <div class="fx-sub-head"><span>ディレイ</span><label class="ios-switch"><input id="fx-delay-enable" type="checkbox" checked /><span class="ios-track"></span></label></div>
+            <div class="fx-row"><span>Delay Time</span><input id="fx-delay-time" type="range" min="0.05" max="0.8" step="0.01" value="0.25" /><span id="val-delay-time">250ms</span></div>
             <div class="fx-row"><span>Delay Mix</span><input id="fx-delay-mix" type="range" min="0" max="1" step="0.02" value="0" /><span id="val-delay-mix">0%</span></div>
+            <div class="fx-row"><span>Delay Feedback</span><input id="fx-delay-feedback" type="range" min="0" max="0.85" step="0.01" value="0.35" /><span id="val-delay-feedback">35%</span></div>
+            <div class="fx-row"><span>Delay Damping</span><input id="fx-delay-damping" type="range" min="800" max="16000" step="100" value="6500" /><span id="val-delay-damping">6500Hz</span></div>
+            <div class="fx-sub-head"><span>リバーブ</span><label class="ios-switch"><input id="fx-reverb-enable" type="checkbox" checked /><span class="ios-track"></span></label></div>
             <div class="fx-row"><span>Reverb Size</span>
               <select id="fx-reverb-size">
                 <option value="small">Small (小部屋 0.6s)</option>
@@ -498,15 +509,12 @@
               <span></span>
             </div>
             <div class="fx-row"><span>Reverb Mix</span><input id="fx-reverb-mix" type="range" min="0" max="1" step="0.02" value="0" /><span id="val-reverb-mix">0%</span></div>
-            <div class="fx-row"><span>Delay Feedback</span><input id="fx-delay-feedback" type="range" min="0" max="0.85" step="0.01" value="0.35" /><span id="val-delay-feedback">35%</span></div>
-            <div class="fx-row"><span>Delay Damping</span><input id="fx-delay-damping" type="range" min="800" max="16000" step="100" value="6500" /><span id="val-delay-damping">6500Hz</span></div>
             <div class="fx-row"><span>Reverb PreDelay</span><input id="fx-reverb-predelay" type="range" min="0" max="0.2" step="0.005" value="0.02" /><span id="val-reverb-predelay">20ms</span></div>
             <div class="fx-row"><span>Reverb Damping</span><input id="fx-reverb-damping" type="range" min="0.05" max="0.95" step="0.05" value="0.55" /><span id="val-reverb-damping">55%</span></div>
           </section>
 
           <section class="io-block">
-            <h4>バイノーラル (ヘッドホン再生 / 空間定位)</h4>
-            <label class="inline-check"><input id="fx-bin-enable" type="checkbox" checked />バイノーラルを有効にする</label>
+            <div class="fx-section-head"><h4>バイノーラル（ヘッドホン再生 / 空間定位）</h4><label class="ios-switch"><input id="fx-bin-enable" type="checkbox" checked /><span class="ios-track"></span></label></div>
             <div class="fx-row"><span>Mode</span>
               <select id="fx-bin-mode">
                 <option value="off">Off (通常ステレオ)</option>
@@ -671,6 +679,10 @@
               <input id="rtc-prefer-h265" type="checkbox" checked />
               H.265 (HEVC) 優先（非対応端末時はVP9/H.264へ自動切替）
             </label>
+            <div class="row-gap" style="margin-top:10px;">
+              <label class="dj-switch-row"><span class="dj-switch-lab">低遅延モード（ワイヤレスマイク用途）</span><span class="ios-switch"><input id="rtc-low-latency" type="checkbox" /><span class="ios-track"></span></span></label>
+            </div>
+            <p class="muted" style="font-size:12px;">受信側のジッタバッファを最小化し、Opusを10msフレーム化します（バッファは接続中でも即時反映、フレーム化は次の接続から）。LAN内向けの設定で、Wi-Fiが混雑すると音切れしやすくなります。音を受ける側の端末でONにしてください。</p>
           </section>
 
           <!-- ホスト専用：ゲスト一時URL発行 -->
@@ -710,6 +722,38 @@
             <button id="btn-rtc-disconnect-modal" class="btn-danger-sm">通信を切断する</button>
             <p id="rtc-status" class="muted">状態: 未接続</p>
           </section>
+
+          <section class="io-block hidden" id="comm-mixer-block">
+            <h4>通信ミキサー（相手ごとの受信音量）</h4>
+            <div id="comm-mixer-list"></div>
+            <p class="muted" style="font-size:12px;">全体の音量・ミュートはメイン画面の COMM フェーダーで調整できます。ここでは相手ごとのバランスを 0〜150% で調整します。</p>
+          </section>
+
+          <section class="io-block" id="manual-block">
+            <h4>サーバーなし手動接続（学内LANなど、外部サーバーが使えない環境用）</h4>
+            <p class="muted">STEP 1・2 の設定（立場／通信モード／映像）を使って、シグナリングサーバーなしで直接つなぎます。合言葉は不要です。手順: ①片方が「接続情報を作成」し、QRかテキストを相手に渡す → ②相手が貼り付けて「適用」を押すと応答情報ができるので、それを渡し返す → ③最初の人が貼り付けて「適用」を押すと接続が始まります。接続後は音声・映像がLAN内で直接流れます。</p>
+            <div class="row-gap">
+              <button id="btn-manual-offer" type="button" class="btn-primary">① 接続情報を作成（発信側）</button>
+            </div>
+            <canvas id="manual-qr" class="manual-qr hidden"></canvas>
+            <label>自分の接続情報（これを相手に渡す）
+              <textarea id="manual-out" readonly rows="4" placeholder="「接続情報を作成」または応答の作成後にここへ表示されます"></textarea>
+            </label>
+            <div class="row-gap">
+              <button id="btn-manual-copy" type="button" class="btn-secondary">接続情報をコピー</button>
+              <span id="manual-qr-note" class="muted"></span>
+            </div>
+            <label>相手から受け取った情報（ここに貼り付け）
+              <textarea id="manual-in" rows="4" placeholder="相手の接続情報／応答情報をそのまま貼り付け"></textarea>
+            </label>
+            <div class="row-gap">
+              <button id="btn-manual-apply" type="button" class="btn-primary">貼り付けた情報を適用（応答作成／接続確定）</button>
+              <button id="btn-manual-scan" type="button" class="btn-secondary">QRをカメラで読む</button>
+              <button id="btn-manual-scan-stop" type="button" class="btn-secondary hidden">読み取りを止める</button>
+            </div>
+            <video id="manual-scan-video" class="manual-scan-video hidden" playsinline muted></video>
+            <p class="muted" style="font-size:12px;">※ 同じLAN（同じネットワーク）同士専用です。ChromeはローカルIPを .local 名に隠すため、mDNSが塞がれたLANでは繋がらない場合があります。その場合は Chrome の設定で「WebRTCでローカルIPを公開する」側に切り替えてください。QR読み取りは BarcodeDetector 対応ブラウザ（Chrome系）のみで、iPhoneではテキスト貼り付けを使ってください。</p>
+          </section>
         </div>
       </div>
     </div>
@@ -720,6 +764,7 @@
   <canvas id="pip-canvas" width="320" height="180" class="hidden"></canvas>
   <video id="pip-video" playsinline muted class="hidden"></video>
 
+  <script src="./qrcode.js"></script>
   <script type="module" src="./app.js"></script>
 </body>
 </html>

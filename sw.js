@@ -1,9 +1,10 @@
-const CACHE_NAME = 'cuepad-pwa-v10-djui'; // ←更新を反映させるためバージョンを上げる
+const CACHE_NAME = 'cuepad-pwa-v14-micch'; // ←更新を反映させるためバージョンを上げる
 const ASSETS = [
   './',
   './index.html',
   './style.css',
   './app.js',
+  './qrcode.js',
   './manifest.json',
   './icon.svg',
   './icon-192.png',
