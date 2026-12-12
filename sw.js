@@ -1,4 +1,4 @@
-const CACHE_NAME = 'cuepad-pwa-v14-micch'; // ←更新を反映させるためバージョンを上げる
+const CACHE_NAME = 'cuepad-pwa-v17-djpads'; // ←更新を反映させるためバージョンを上げる
 const ASSETS = [
   './',
   './index.html',

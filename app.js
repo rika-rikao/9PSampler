@@ -215,6 +215,7 @@ function createDefaultDj() {
     glitchMix: 0.85,
     glitchHold: false,
     quantize: true,
+    delayEnabled: false, // v16: master on/off for the BPM-synced delay
     delaySync: true,
     delayDiv: 3,         // index into DJ_DELAY_DIVS (1/8)
     delayTime: 0.375,
@@ -475,6 +476,11 @@ function normalizeDj(dj) {
   merged.syncFactor2 = [0.5, 1, 2].includes(Number(merged.syncFactor2)) ? Number(merged.syncFactor2) : 1;
   merged.deck1Tab = Math.min(4, Math.max(0, merged.deck1Tab | 0));
   merged.deck2Tab = Math.min(4, Math.max(0, merged.deck2Tab | 0));
+  // v16 migration: saves from before the delay on/off toggle have no
+  // delayEnabled; preserve their audible behaviour (Mix > 0 meant on).
+  merged.delayEnabled = typeof (dj && dj.delayEnabled) === 'boolean'
+    ? dj.delayEnabled
+    : (Number(merged.delayMix) || 0) > 0;
   return merged;
 }
 // One-knob DJ filter mapping. x: -1..1 (left=HP sweep, right=LP sweep),
@@ -509,6 +515,43 @@ function normalizeFx(fx) {
   return merged;
 }
 
+// v17: DJ-mode effect pads are an independent bank, separate from the
+// sampler tabs. Same pad shape as sampler pads so togglePad()/FX/storage
+// work unchanged, but state (state.djPads) and audio keys (djpad_N) are
+// their own: editing a sampler tab never changes the DJ pads and vice versa.
+function createDefaultDjPads() {
+  return Array.from({ length: PAD_COUNT }, (_, p) => ({
+    id: `djpad_${p}`,
+    name: `DJ Pad ${p + 1}`,
+    hasAudio: false,
+    fileName: '',
+    mode: 'oneshot',
+    inPlaylist: false,
+    startSec: 0,
+    loopA: 0,
+    loopB: 0,
+    fadeIn: 0,
+    fadeOut: 0.2,
+    volume: 1.0,
+    sourceUrl: '',
+    fx: createDefaultFx()
+  }));
+}
+function normalizeDjPads(src) {
+  const def = createDefaultDjPads();
+  if (!Array.isArray(src)) return def;
+  return def.map((d, i) => {
+    const p = src[i] && typeof src[i] === 'object' ? src[i] : {};
+    const merged = Object.assign({}, d, p, { id: d.id });
+    merged.name = typeof merged.name === 'string' && merged.name ? merged.name : d.name;
+    merged.hasAudio = !!merged.hasAudio;
+    merged.mode = merged.mode === 'loop' ? 'loop' : 'oneshot';
+    merged.volume = Math.max(0, Math.min(1.5, Number(merged.volume) || 1));
+    merged.fx = normalizeFx(merged.fx);
+    return merged;
+  });
+}
+
 function createDefaultState() {
   return {
     activeTab: 0,
@@ -532,6 +575,7 @@ function createDefaultState() {
     micFx: createDefaultFx(),
     dj: createDefaultDj(),
     djLib: createDefaultDjLib(),
+    djPads: createDefaultDjPads(),
     tabs: Array.from({ length: TAB_COUNT }, (_, t) => ({
       name: `Set ${t + 1}`,
       pads: Array.from({ length: PAD_COUNT }, (_, p) => ({
@@ -3956,7 +4000,7 @@ function applyDjToChain(nodes, dj) {
   const dSec = dj.delaySync ? djDelaySeconds(dj.bpm, dj.delayDiv) : dj.delayTime;
   nodes.delay.delayTime.setTargetAtTime(Math.min(1.9, dSec), now, T);
   nodes.dFb.gain.setTargetAtTime(Math.min(0.85, dj.delayFeedback), now, T);
-  nodes.dWet.gain.setTargetAtTime(Math.max(0, Math.min(1, dj.delayMix)), now, T);
+  nodes.dWet.gain.setTargetAtTime(dj.delayEnabled ? Math.max(0, Math.min(1, dj.delayMix)) : 0, now, T);
 }
 function applyDjParams() {
   if (!audioCtx) return;
@@ -3996,7 +4040,7 @@ function applyDjSync() {
       // when the browser cannot actually honour KEY LOCK.
       if (pmSw && 'checked' in pmSw) pmSw.checked = want === 'key';
       if (pmLab) {
-        pmLab.textContent = eff === 'key' ? '🎵 KEY LOCK' : (want === 'key' ? '🎵 KEY LOCK（非対応のためVINYL再生中）' : '💿 VINYL');
+        pmLab.textContent = eff === 'key' ? '🎵 KEY LOCK' : (want === 'key' ? '🎵 KEY LOCK（非対応）' : '💿 VINYL');
         pmLab.title = want === 'key' && eff !== 'key'
           ? 'このブラウザは preservesPitch 非対応のため VINYL で再生しています'
           : '再生速度でピッチが変わる VINYL / 変わらない KEY LOCK を切替';
@@ -4229,6 +4273,39 @@ function setDjPadDot(padId, dotId, nx, ny) {
   const dot = $(dotId);
   if (dot) { dot.style.left = `${nx * 100}%`; dot.style.top = `${ny * 100}%`; }
 }
+// Crossfader glow fill: DISC1 side (v<0) fills green from the left edge to
+// the thumb, DISC2 side (v>0) fills red from the thumb to the right edge;
+// glow strength scales with |v|. Driven via CSS custom properties so both
+// WebKit and Firefox track pseudo-elements can paint it.
+function updateXfadeFill(v) {
+  const el = $('dj-xfade');
+  if (!el) return;
+  const val = Math.max(-1, Math.min(1, Number(v) || 0));
+  // Fill reaches the thumb centre: native thumb travel is inset by half the
+  // 26px cap on each side, so map the value onto that range.
+  const w = el.clientWidth || 200;
+  const pct = ((13 + ((val + 1) / 2) * Math.max(0, w - 26)) / w) * 100;
+  const a = Math.abs(val);
+  let from = pct, to = pct, color = 'rgba(0,0,0,0)';
+  if (val < 0) { from = 0; to = pct; color = `rgba(48,230,110,${(0.55 + 0.45 * a).toFixed(3)})`; }
+  else if (val > 0) { from = pct; to = 100; color = `rgba(255,64,48,${(0.55 + 0.45 * a).toFixed(3)})`; }
+  el.style.setProperty('--xf-from', from.toFixed(2) + '%');
+  el.style.setProperty('--xf-to', to.toFixed(2) + '%');
+  el.style.setProperty('--xf-fill', color);
+  el.style.setProperty('--xf-glow', a.toFixed(3));
+}
+// v16: yellow fill/glow on the delay faders while the delay is on. The fill
+// runs from the left edge to the thumb centre (thumb travel is inset by half
+// the 20px cap) and its density/glow scale with the fader's normalised value.
+function updateDelayFaderFill(el, value, max, enabled) {
+  if (!el) return;
+  const ratio = Math.max(0, Math.min(1, (Number(value) || 0) / (Number(max) || 1)));
+  const w = el.clientWidth || 200;
+  const pct = ((10 + ratio * Math.max(0, w - 20)) / w) * 100;
+  el.style.setProperty('--delay-fill-pct', pct.toFixed(2) + '%');
+  el.style.setProperty('--delay-fill-alpha', enabled ? (0.35 + 0.65 * ratio).toFixed(3) : '0');
+  el.style.setProperty('--delay-glow', enabled ? ratio.toFixed(3) : '0');
+}
 function syncDjUi() {
   const dj = normalizeDj(state.dj);
   const setT = (id, t) => { const el = $(id); if (el) el.textContent = t; };
@@ -4255,6 +4332,10 @@ function syncDjUi() {
   const fh = $('dj-filter-hold'); if (fh) fh.checked = dj.filterHold;
   const gh = $('dj-glitch-hold'); if (gh) gh.checked = dj.glitchHold;
   const qz = $('dj-quantize'); if (qz) qz.checked = dj.quantize;
+  const de = $('dj-delay-enable'); if (de) de.checked = dj.delayEnabled;
+  const dBlock = $('dj-delay-block'); if (dBlock) dBlock.classList.toggle('delay-on', dj.delayEnabled);
+  updateDelayFaderFill($('dj-delay-fb'), dj.delayFeedback, 0.85, dj.delayEnabled);
+  updateDelayFaderFill($('dj-delay-mix'), dj.delayMix, 1, dj.delayEnabled);
   const ds = $('dj-delay-sync'); if (ds) ds.checked = dj.delaySync;
   setV('dj-delay-div', dj.delayDiv);
   setV('dj-delay-fb', dj.delayFeedback);
@@ -4263,6 +4344,7 @@ function syncDjUi() {
     ? `${DJ_DELAY_DIVS[dj.delayDiv].label} = ${djDelaySeconds(dj.bpm, dj.delayDiv).toFixed(3)}s`
     : `${dj.delayTime.toFixed(2)}s (手動)`);
   const xfEl = $('dj-xfade'); if (xfEl && document.activeElement !== xfEl) xfEl.value = dj.xfade;
+  updateXfadeFill(dj.xfade);
   setV('dj-sync-target', dj.syncTarget);
   setT('dj-xfade-val', dj.xfade === 0 ? 'CENTER' : (dj.xfade < 0 ? `DISC1 ${Math.round((1 + dj.xfade) * 100)}%` : `DISC2 ${Math.round((1 - dj.xfade) * 100)}%`));
   setT('val-dj-delay-fb', `${Math.round(dj.delayFeedback * 100)}%`);
@@ -4859,7 +4941,7 @@ function renderDjDecks() {
     if (!tabsEl || !listEl) continue;
     const cur = djDeckTabIdx(no);
     tabsEl.innerHTML = djDeckLib(no).tabs.map((t, i) =>
-      `<button class="dj-list-tab ${i === cur ? 'on' : ''}" data-deck="${no}" data-tab="${i}">${djEsc(t.name)} (${t.tracks.length})</button>`).join('');
+      `<button class="dj-list-tab ${i === cur ? 'on' : ''}" data-deck="${no}" data-tab="${i}"><span class="dj-list-tab-name">${djEsc(t.name)}</span><span class="dj-list-tab-count">(${t.tracks.length})</span></button>`).join('');
     tabsEl.querySelectorAll('.dj-list-tab').forEach((b) => {
       b.onclick = () => {
         state.dj = normalizeDj(state.dj);
@@ -4867,7 +4949,7 @@ function renderDjDecks() {
         saveMeta(); renderDjDecks();
       };
       b.ondblclick = () => renameDjListPrompt(no, Number(b.dataset.tab));
-      b.title = 'クリックで切替 / ダブルクリックで名前変更';
+      b.title = `${djDeckLib(no).tabs[Number(b.dataset.tab)].name} (${djDeckLib(no).tabs[Number(b.dataset.tab)].tracks.length}曲) — クリックで切替 / ダブルクリックで名前変更`;
     });
     const tracks = djDeckTracks(no);
     const d = djDecks[no];
@@ -4916,28 +4998,128 @@ function renderDjDecks() {
     if (abEl) abEl.textContent = tr && tr.loopB > tr.loopA ? `A ${djFmtTime(tr.loopA)} → B ${djFmtTime(tr.loopB)}（ループ中）` : (tr && tr.loopA ? `A ${djFmtTime(tr.loopA)}（B未設定）` : 'A-B 未設定');
   }
 }
+let djPadPendingIdx = -1;
+function djPads() {
+  state.djPads = normalizeDjPads(state.djPads);
+  return state.djPads;
+}
+async function loadDjPadFile(idx, file) {
+  const pad = djPads()[idx];
+  if (!pad || !file) return;
+  await ensureAudio();
+  const wasDefaultName = /^DJ Pad \d+$/.test(pad.name || '');
+  const decoded = await loadAudioFileToPad(pad, file);
+  if (!decoded) return;
+  if (wasDefaultName) pad.name = file.name.replace(/\.[^.]+$/, '');
+  saveMeta();
+  renderDjMiniPads();
+}
+async function editDjPad(idx) {
+  const pad = djPads()[idx];
+  if (!pad) return;
+  const choice = uiPrompt(
+    `DJパッド「${pad.name}」の編集\n1: 音声を設定／差し替え\n2: 名前を変更\n3: 音声を削除\n（空欄／キャンセルで閉じる）`,
+    ''
+  );
+  if (choice === null) return;
+  const c = choice.trim();
+  if (c === '1') {
+    djPadPendingIdx = idx;
+    const input = $('dj-minipad-file');
+    if (input) input.click();
+  } else if (c === '2') {
+    const name = uiPrompt('DJパッドの名前', pad.name);
+    if (name !== null && name.trim()) {
+      pad.name = name.trim();
+      saveMeta();
+      renderDjMiniPads();
+    }
+  } else if (c === '3') {
+    if (activeVoices.has(pad.id)) stopPad(pad.id, 0.05, false);
+    pad.hasAudio = false;
+    pad.fileName = '';
+    bufferCache.delete(pad.id);
+    await dbDel('audio', pad.id);
+    saveMeta();
+    renderDjMiniPads();
+  }
+}
 function renderDjMiniPads() {
   const wrap = $('dj-minipads');
   if (!wrap) return;
   wrap.innerHTML = '';
-  const pads = state.tabs[state.activeTab]?.pads || [];
+  const pads = djPads();
+  const tabLab = $('dj-minipad-tab');
+  if (tabLab) {
+    const withAudio = pads.filter((p) => p.hasAudio).length;
+    tabLab.textContent = `（DJ専用・音声あり ${withAudio}/${pads.length}）`;
+  }
+  const fileInput = $('dj-minipad-file');
+  if (fileInput && !fileInput.dataset.bound) {
+    fileInput.dataset.bound = '1';
+    fileInput.onchange = async (e) => {
+      const file = e.target.files && e.target.files[0];
+      const idx = djPadPendingIdx;
+      djPadPendingIdx = -1;
+      e.target.value = '';
+      if (file && idx >= 0) await loadDjPadFile(idx, file);
+    };
+  }
   pads.forEach((pad, i) => {
     const b = uiDoc().createElement('button');
+    b.type = 'button';
     b.className = 'dj-minipad';
     b.dataset.idx = i;
-    b.textContent = pad.name || `Pad ${i + 1}`;
-    b.onclick = async () => { await ensureAudio(); togglePad(pad); };
+    b.title = pad.hasAudio
+      ? `${pad.name} を発音／停止（長押し／右クリックで編集）`
+      : `${pad.name} は空です。タップで音声を設定`;
+    let longTimer = null;
+    let longFired = false;
+    b.addEventListener('pointerdown', () => {
+      longFired = false;
+      longTimer = setTimeout(() => { longTimer = null; longFired = true; editDjPad(i); }, 550);
+    });
+    const cancelLong = () => { if (longTimer) { clearTimeout(longTimer); longTimer = null; } };
+    b.addEventListener('pointerup', cancelLong);
+    b.addEventListener('pointerleave', cancelLong);
+    b.addEventListener('pointercancel', cancelLong);
+    b.addEventListener('contextmenu', (e) => { e.preventDefault(); cancelLong(); editDjPad(i); });
+    b.addEventListener('dragover', (e) => { e.preventDefault(); b.classList.add('drag-over'); });
+    b.addEventListener('dragleave', () => b.classList.remove('drag-over'));
+    b.addEventListener('drop', async (e) => {
+      e.preventDefault();
+      b.classList.remove('drag-over');
+      const file = e.dataTransfer.files && e.dataTransfer.files[0];
+      if (file) await loadDjPadFile(i, file);
+    });
+    b.onclick = async () => {
+      if (longFired) { longFired = false; return; }
+      if (!pad.hasAudio) {
+        djPadPendingIdx = i;
+        const input = $('dj-minipad-file');
+        if (input) input.click();
+        return;
+      }
+      const wasPlaying = activeVoices.has(pad.id);
+      await ensureAudio();
+      await togglePad(pad);
+      refreshDjMiniPads();
+      if (!wasPlaying && !activeVoices.has(pad.id)) {
+        uiAlert(`「${pad.name}」の音声データが見つかりませんでした。\n長押し／右クリックの編集から音声を設定し直してください。`);
+      }
+    };
     wrap.appendChild(b);
   });
+  refreshDjMiniPads();
 }
 function refreshDjMiniPads() {
   const wrap = $('dj-minipads');
   if (!wrap) return;
-  const pads = state.tabs[state.activeTab]?.pads || [];
+  const pads = djPads();
   wrap.querySelectorAll('.dj-minipad').forEach((b, i) => {
     const pad = pads[i];
     if (!pad) return;
-    b.textContent = pad.hasAudio ? (pad.name || `Pad ${i + 1}`) : `${pad.name || `Pad ${i + 1}`} (空)`;
+    b.textContent = pad.hasAudio ? pad.name : `＋ ${pad.name}`;
     b.classList.toggle('on', activeVoices.has(pad.id));
     b.classList.toggle('empty', !pad.hasAudio);
   });
@@ -5086,6 +5268,7 @@ function bindDjDeckEvents() {
   if (xf) xf.oninput = (e) => {
     state.dj = normalizeDj(state.dj);
     state.dj.xfade = parseFloat(e.target.value);
+    updateXfadeFill(state.dj.xfade);
     applyDjParams();
   };
   if (xf) xf.onchange = () => saveMeta();
@@ -5094,6 +5277,7 @@ function bindDjDeckEvents() {
     state.dj = normalizeDj(state.dj);
     state.dj.xfade = 0;
     if (xf) xf.value = 0;
+    updateXfadeFill(0);
     applyDjParams(); saveMeta();
   };
 }
@@ -5116,6 +5300,13 @@ function bindDjEvents() {
   $('dj-filter-hold').onchange = (e) => upd((dj) => { dj.filterHold = e.target.checked; });
   $('dj-glitch-hold').onchange = (e) => upd((dj) => { dj.glitchHold = e.target.checked; });
   $('dj-quantize').onchange = (e) => upd((dj) => { dj.quantize = e.target.checked; });
+  const delayEnableEl = $('dj-delay-enable');
+  if (delayEnableEl) delayEnableEl.onchange = (e) => {
+    const val = !!e.target.checked; // capture before upd() re-syncs the UI
+    // v17: on/off and fader values are independent. Toggling never moves
+    // Mix/Feedback, and moving a fader never toggles the delay.
+    upd((dj) => { dj.delayEnabled = val; });
+  };
   $('dj-delay-sync').onchange = (e) => upd((dj) => { dj.delaySync = e.target.checked; });
   $('dj-delay-div').onchange = (e) => upd((dj) => { dj.delayDiv = parseInt(e.target.value, 10); });
   $('dj-delay-fb').oninput = (e) => upd((dj) => { dj.delayFeedback = parseFloat(e.target.value); });
@@ -5454,10 +5645,37 @@ async function applyImportedPreset(json, audioMap = null, baseUrl = null, status
       }
     }
   }
+  if (Array.isArray(json.djPads)) {
+    state.djPads = normalizeDjPads(json.djPads);
+    for (let p = 0; p < state.djPads.length; p++) {
+      const src = json.djPads[p] || {};
+      const dst = state.djPads[p];
+      if (audioMap && src.audioUrl) {
+        const keyName = src.audioUrl.replace(/^\.\//, '');
+        const audioData = audioMap.get(keyName) || audioMap.get(src.audioUrl);
+        if (audioData) {
+          await dbSet('audio', dst.id, audioData.buffer.slice(audioData.byteOffset, audioData.byteOffset + audioData.byteLength));
+          bufferCache.delete(dst.id);
+          dst.hasAudio = true;
+          dst.fileName = keyName.split('/').pop();
+        }
+      } else if (baseUrl && src.audioUrl) {
+        if (statusEl) statusEl.textContent = `音声取得中: ${dst.name}...`;
+        const resolvedUrl = new URL(src.audioUrl, baseUrl).href;
+        const audioRes = await fetch(resolvedUrl);
+        if (!audioRes.ok) throw new Error(`音声取得失敗 (${resolvedUrl})`);
+        await dbSet('audio', dst.id, await audioRes.arrayBuffer());
+        bufferCache.delete(dst.id);
+        dst.hasAudio = true;
+        dst.fileName = resolvedUrl.split('/').pop();
+      }
+    }
+  }
   saveMeta();
   renderTabs();
   renderGrid();
   updatePlaylistUI();
+  renderDjMiniPads();
 }
 
 function bindStorageEvents() {
@@ -5512,9 +5730,12 @@ function bindStorageEvents() {
       const exportState = JSON.parse(JSON.stringify(state));
       const zipEntries = [];
 
-      for (let t = 0; t < exportState.tabs.length; t++) {
-        for (let p = 0; p < exportState.tabs[t].pads.length; p++) {
-          const pad = exportState.tabs[t].pads[p];
+      const exportPads = [];
+      for (const tab of exportState.tabs) exportPads.push(...tab.pads);
+      if (Array.isArray(exportState.djPads)) exportPads.push(...exportState.djPads);
+      for (let p = 0; p < exportPads.length; p++) {
+        {
+          const pad = exportPads[p];
           if (!pad.hasAudio) continue;
 
           status.textContent = `変換中 (${codec.toUpperCase()} ${channels === 2 ? '80k St' : '40k Mono'}): ${pad.name}...`;
@@ -5677,6 +5898,7 @@ async function init() {
     state.micFx = normalizeFx(saved.micFx || saved.fx);
     state.dj = normalizeDj(saved.dj);
     state.djLib = normalizeDjLib(saved.djLib);
+    state.djPads = normalizeDjPads(saved.djPads);
     // ★古いバージョンの値('sender'/'receiver')をマイグレーション補正
     if (!['host', 'guest'].includes(state.lastRtcRole)) state.lastRtcRole = 'host';
     if (!['send', 'recv', 'duplex'].includes(state.lastCommMode)) state.lastCommMode = 'duplex';
